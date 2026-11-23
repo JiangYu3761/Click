@@ -1,4 +1,5 @@
 // Compiled together with the native reader by run_mac_pdf_reading_regression.py.
+import ScreenCaptureKit
 private func check(_ pass: @autoclosure () -> Bool, _ message: String) {
     guard pass() else { fatalError(message) }
 }
@@ -10,9 +11,20 @@ private func pump(_ seconds: TimeInterval = 0.08) {
 private func createPDF(at file: URL) {
     var page = CGRect(x: 0, y: 0, width: 600, height: 800)
     let context = CGContext(file as CFURL, mediaBox: &page, nil)!
-    let style: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 18)]
+    let style: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 18), .foregroundColor: NSColor.black]
+    let bitmap = CGContext(data: nil, width: 32, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
+                           space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                           bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    bitmap.setFillColor(CGColor(srgbRed: 0.12, green: 0.42, blue: 0.84, alpha: 1))
+    bitmap.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+    bitmap.setFillColor(CGColor(srgbRed: 0.91, green: 0.48, blue: 0.12, alpha: 1))
+    bitmap.fill(CGRect(x: 16, y: 0, width: 16, height: 16))
+    let image = bitmap.makeImage()!
     for i in 1...5 {
         context.beginPDFPage(nil)
+        context.setFillColor(CGColor(srgbRed: 0.12, green: 0.62, blue: 0.22, alpha: 1))
+        context.fill(CGRect(x: 60, y: 450, width: 100, height: 40))
+        context.draw(image, in: CGRect(x: 200, y: 450, width: 120, height: 55))
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
         ("Read 2:14 and the nearby words." as NSString).draw(at: NSPoint(x: 42, y: 380), withAttributes: style)
@@ -23,6 +35,121 @@ private func createPDF(at file: URL) {
         context.endPDFPage()
     }
     context.closePDF()
+}
+
+@available(macOS 14.4, *)
+private func windowImage(_ window: NSWindow) -> NSBitmapImageRep {
+    // ScreenCaptureKit composites PDFKit's tiled layers. cacheDisplay can return blank paper.
+    let windowID = CGWindowID(window.windowNumber)
+    let size = window.frame.size
+    var captured: Result<CGImage, Error>?
+    Task { @MainActor in
+        do {
+            let content = try await SCShareableContent.currentProcess
+            guard let target = content.windows.first(where: { $0.windowID == windowID }) else {
+                fatalError("The synthetic reader window is unavailable")
+            }
+            let filter = SCContentFilter(desktopIndependentWindow: target)
+            let config = SCStreamConfiguration()
+            config.width = Int(size.width)
+            config.height = Int(size.height)
+            config.showsCursor = false
+            config.ignoreShadowsSingleWindow = true
+            config.ignoreGlobalClipSingleWindow = true
+            captured = .success(try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config))
+        } catch {
+            captured = .failure(error)
+        }
+    }
+    let deadline = Date().addingTimeInterval(12)
+    while captured == nil && Date() < deadline { pump(0.02) }
+    guard let captured else { fatalError("Timed out capturing the synthetic reader window") }
+    return NSBitmapImageRep(cgImage: try! captured.get())
+}
+
+private struct FixtureRGB {
+    let red: CGFloat
+    let green: CGFloat
+    let blue: CGFloat
+
+    var luminance: CGFloat { 0.2126 * red + 0.7152 * green + 0.0722 * blue }
+    func distance(from other: Self) -> CGFloat {
+        max(abs(red - other.red), abs(green - other.green), abs(blue - other.blue))
+    }
+}
+
+@available(macOS 14.4, *)
+private func checkPDFColors(_ reader: MacPDFReaderController, _ window: NSWindow, select: (MacPDFColorMode) -> Void) {
+    let pdf = reader.pdfView
+    let page = pdf.currentPage!
+    let selection = page.selection(for: (page.string! as NSString).range(of: "2:14 and the nearby words"))!
+    let line = selection.bounds(for: page)
+    func sample(_ bitmap: NSBitmapImageRep, pagePoint: NSPoint) -> FixtureRGB {
+        let point = pdf.convert(pdf.convert(pagePoint, from: page), to: nil)
+        let x = Int(point.x * CGFloat(bitmap.pixelsWide) / window.frame.width)
+        let y = bitmap.pixelsHigh - 1 - Int(point.y * CGFloat(bitmap.pixelsHigh) / window.frame.height)
+        let c = bitmap.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
+        return FixtureRGB(red: c.redComponent, green: c.greenComponent, blue: c.blueComponent)
+    }
+    let pageIndex = reader.currentPageIndex
+    let scale = pdf.scaleFactor
+    var original: [FixtureRGB] = []
+    for mode: MacPDFColorMode in [.original, .dark, .warmDark, .original] {
+        select(mode)
+        check(reader.currentPageIndex == pageIndex && abs(pdf.scaleFactor - scale) < 0.001, "palette moved or zoomed the page")
+        if !original.isEmpty {
+            check(pdf.currentSelection?.string == selection.string, "changing palette cleared the active PDF selection")
+        }
+        pdf.clearSelection()
+        pump(0.35)
+        let bitmap = windowImage(window)
+        if let directory = ProcessInfo.processInfo.environment["CLICK_PDF_FIXTURE_SCREENSHOTS"] {
+            let url = URL(fileURLWithPath: directory).appendingPathComponent("\(mode.rawValue).png")
+            try! bitmap.representation(using: .png, properties: [:])!.write(to: url)
+        }
+        let paper = sample(bitmap, pagePoint: NSPoint(x: 450, y: 540))
+        let vector = sample(bitmap, pagePoint: NSPoint(x: 100, y: 470))
+        let blue = sample(bitmap, pagePoint: NSPoint(x: 230, y: 475))
+        let orange = sample(bitmap, pagePoint: NSPoint(x: 290, y: 475))
+        var textPixels: [FixtureRGB] = []
+        for y in stride(from: line.minY, to: line.maxY, by: 1) {
+            for x in stride(from: line.minX, to: line.maxX, by: 1) {
+                textPixels.append(sample(bitmap, pagePoint: NSPoint(x: x, y: y)))
+            }
+        }
+        // Sort glyph pixels by contrast to the surrounding paper and skip a few outliers.
+        let ink = textPixels.sorted { abs($0.luminance - paper.luminance) > abs($1.luminance - paper.luminance) }[10]
+        let colors = [paper, ink, vector, blue, orange]
+        if mode == .original {
+            check(paper.luminance > 0.9 && ink.luminance < 0.15, "original paper/ink: \(paper), \(ink)")
+            if original.isEmpty { original = colors } else {
+                check(zip(colors, original).allSatisfy { $0.distance(from: $1) < 0.025 }, "original colors not restored")
+            }
+        } else {
+            check(paper.luminance < 0.22 && ink.luminance - paper.luminance > 0.45,
+                  "dark paper and readable glyphs missing for \(mode): \(paper), \(ink)")
+            if mode == .warmDark {
+                check(ink.red - ink.blue > 0.10, "warm glyphs are not warm: \(ink)")
+            }
+        }
+        check(vector.green > max(vector.red, vector.blue) + 0.15, "green vector lost its hue: \(vector)")
+        check(blue.blue > blue.red + 0.2 && orange.red > orange.blue + 0.2, "embedded image lost its two colors: \(blue), \(orange)")
+        pdf.setCurrentSelection(selection, animate: false)
+        check(pdf.currentSelection?.string == "2:14 and the nearby words", "selection lost for \(mode)")
+        if mode != .original {
+            pump()
+            let selected = windowImage(window)
+            let changed = stride(from: line.minY, to: line.maxY, by: 3).flatMap { y in
+                stride(from: line.minX, to: line.maxX, by: 3).map { x -> Bool in
+                    let point = NSPoint(x: x, y: y)
+                    return sample(bitmap, pagePoint: point).distance(from: sample(selected, pagePoint: point)) > 0.08
+                }
+            }
+            check(changed.filter { $0 }.count > changed.count / 5, "selected text has no visible highlight in \(mode)")
+        }
+        print("Window pixels \(mode): paper \(paper), ink \(ink), vector \(vector), image \(blue), \(orange)")
+    }
+    pdf.clearSelection()
 }
 
 private extension MacPDFReaderController {
@@ -73,16 +200,69 @@ private extension LocalReaderSpeech {
 }
 
 private extension AppDelegate {
-    func checkFixedHeader() {
-        buildWindow()
-        hideMainLibraryForReading()
-        window.contentView?.layoutSubtreeIfNeeded()
-        guard let header = readerHeaderView else { fatalError("missing reader toolbar") }
-        for content in [webView as NSView, pdfReader.view, comicReader.webView as NSView] {
-            check(!header.isHidden && content.frame.maxY <= header.frame.minY + 1, "toolbar overlays reader")
+    func choosePDFPalette(_ mode: MacPDFColorMode) {
+        var settings: NSMenu?
+        let observer = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification,
+                                                              object: nil, queue: nil) { notification in
+            guard let menu = notification.object as? NSMenu, menu.title == "阅读设置" else { return }
+            settings = menu
+            RunLoop.main.perform(inModes: [.eventTracking, .common]) { menu.cancelTrackingWithoutAnimation() }
         }
-        window.orderOut(nil)
-        print("Fixed toolbar reserves a separate row above PDF, EPUB and comic content")
+        settingsButton.performClick(nil)
+        NotificationCenter.default.removeObserver(observer)
+        guard let settings, let item = settings.item(withTitle: mode.title) else { fatalError("palette missing in 排版") }
+        let marked = MacPDFColorMode.allCases.filter { settings.item(withTitle: $0.title)?.state == .on }
+        check(marked == [pdfReader.colorMode], "wrong palette is marked in 排版")
+        settings.performActionForItem(at: settings.index(of: item))
+        check(pdfReader.colorMode == mode && UserDefaults.standard.string(forKey: MacPDFColorMode.preferenceKey) == mode.rawValue,
+              "palette menu failed to apply and save \(mode)")
+    }
+
+    func checkReaderTitlebar(file: URL) {
+        buildWindow()
+        defer { window.orderOut(nil) }
+        hideMainLibraryForReading()
+        isPDFReadingMode = true
+        pdfAreaButton.isHidden = false
+        pdfReader.view.isHidden = false
+        webView.isHidden = true
+        comicReader.webView.isHidden = true
+        window.orderBack(nil)
+        check(window.titlebarAccessoryViewControllers.contains(readerTitlebarAccessory), "missing reader titlebar accessory")
+        let buttons = [libraryButton, contentsButton, notesButton, pdfAreaButton, settingsButton, readerMoreButton]
+        for width in [900, 340, 900] {
+            window.setContentSize(NSSize(width: width, height: 630))
+            pump()
+            window.contentView!.layoutSubtreeIfNeeded()
+            for content in [webView as NSView, pdfReader.view, comicReader.webView as NSView] {
+                let top = content.convert(content.bounds, to: nil).maxY
+                check(abs(top - window.contentLayoutRect.maxY) < 1, "reader top \(top) vs AppKit content \(window.contentLayoutRect) at \(width)")
+            }
+            let trafficLight = window.standardWindowButton(.zoomButton)!
+            let rightEdge = trafficLight.convert(trafficLight.bounds, to: nil).maxX
+            for button in buttons {
+                let rect = button.convert(button.bounds, to: nil)
+                check(button.isDescendant(of: readerTitlebarAccessory.view) && !button.isHiddenOrHasHiddenAncestor, "unavailable \(button.accessibilityLabel() ?? "button")")
+                check(rect.minY >= window.contentLayoutRect.maxY - 1 && rect.minX > rightEdge && rect.maxX <= window.frame.width + 1,
+                      "clipped or overlapping titlebar control \(rect) at width \(width)")
+            }
+        }
+        pdfAreaButton.performClick(nil)
+        check(pdfReader.pdfView.areaSelectionMode, "titlebar area selection did not turn on")
+        pdfAreaButton.performClick(nil)
+        check(!pdfReader.pdfView.areaSelectionMode, "titlebar area selection did not turn off")
+
+        check(pdfReader.load(url: file, mode: .single, viewportWidth: 900), "synthetic PDF titlebar load")
+        if #available(macOS 14.4, *) {
+            let previous = UserDefaults.standard.string(forKey: MacPDFColorMode.preferenceKey)
+            defer { UserDefaults.standard.set(previous, forKey: MacPDFColorMode.preferenceKey) }
+            checkPDFColors(pdfReader, window, select: choosePDFPalette)
+        }
+        revealMainLibraryAfterFailedOpen(from: libraryHomeWebView)
+        check(!window.titlebarAccessoryViewControllers.contains(readerTitlebarAccessory), "reader controls visible over library")
+        hideMainLibraryForReading()
+        check(window.titlebarAccessoryViewControllers.contains(readerTitlebarAccessory), "titlebar missing when returning to reading")
+        print("Reading controls use the system titlebar at 340 and 900 points, area selection toggles, and the library hides the accessory")
     }
 
     func checkWordSheet(on host: NSWindow) {
@@ -174,9 +354,9 @@ private enum PDFInteractionRegression {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try! FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
-        AppDelegate().checkFixedHeader()
         let file = temp.appendingPathComponent("sample.pdf")
         createPDF(at: file)
+        AppDelegate().checkReaderTitlebar(file: file)
         let reader = MacPDFReaderController()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)

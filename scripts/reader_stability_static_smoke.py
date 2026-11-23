@@ -48,7 +48,7 @@ REQUIRED_MARKERS = {
     "vertical wheel suppression": "event.preventDefault();",
     "immersive chrome hidden default": "setReaderChromeVisible(false)",
     "immersive chrome monitor": "installReaderChromeMonitor",
-    "immersive chrome reader avoids header": "webView.topAnchor.constraint(equalTo: header.bottomAnchor)",
+    "reader starts below the native title bar": "webView.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor)",
     "immersive chrome reader avoids footer": "webView.bottomAnchor.constraint(equalTo: footer.topAnchor",
     "image height containment": "max-height: calc(100vh - 16px)",
     "image page break protection": "break-inside: avoid !important;",

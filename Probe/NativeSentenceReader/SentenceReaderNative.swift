@@ -4,6 +4,7 @@ import AVFoundation
 import Speech
 import UniformTypeIdentifiers
 import PDFKit
+import CoreImage
 import CryptoKit
 import SQLite3
 import CoreServices
@@ -231,6 +232,50 @@ private final class WindowDragView: NSView {
 
 private enum MacPDFFit: String {
     case height, width
+}
+
+private enum MacPDFColorMode: String, CaseIterable {
+    case original = "pdfOriginal"
+    case dark = "pdfDark"
+    case warmDark = "pdfWarmDark"
+
+    static let preferenceKey = "SentenceReader.pdfColorMode.v1"
+
+    var title: String {
+        switch self {
+        case .original: return "原稿配色"
+        case .dark: return "黑底柔白字"
+        case .warmDark: return "黑底暖黄字"
+        }
+    }
+
+    func makeDisplayFilter() -> CIFilter? {
+        guard self != .original else { return nil }
+        let white = SIMD3<Float>(repeating: 1)
+        let ink = self == .warmDark ? SIMD3<Float>(0.96, 0.84, 0.65) : SIMD3<Float>(0.91, 0.92, 0.93)
+        let dimension = 17
+        var cube: [Float] = []
+        cube.reserveCapacity(dimension * dimension * dimension * 4)
+        for blue in 0..<dimension {
+            for green in 0..<dimension {
+                for red in 0..<dimension {
+                    let rgb = SIMD3<Float>(Float(red), Float(green), Float(blue)) / Float(dimension - 1)
+                    let light = max(rgb.x, rgb.y, rgb.z)
+                    let dark = min(rgb.x, rgb.y, rgb.z)
+                    // Reverse lightness, keeping the original hue of colored ink and highlights.
+                    let reversed = rgb + (1 - light - dark)
+                    let neutral = max(0, 1 - 3 * (light - dark))
+                    let color = reversed * (white + (ink - white) * neutral)
+                    cube.append(contentsOf: [color.x, color.y, color.z, 1])
+                }
+            }
+        }
+        return CIFilter(name: "CIColorCubeWithColorSpace", parameters: [
+            "inputCubeDimension": dimension,
+            "inputCubeData": cube.withUnsafeBufferPointer { Data(buffer: $0) },
+            "inputColorSpace": CGColorSpace(name: CGColorSpace.sRGB)!,
+        ])
+    }
 }
 
 private enum MacPDFPageMode: String {
@@ -853,6 +898,7 @@ private final class MacPDFReaderController: NSObject {
     private var audioNotesByAnnotationID: [String: [[String: Any]]] = [:]
     private(set) var pageMode: MacPDFPageMode = .automatic
     private(set) var fitMode: MacPDFFit = .height
+    private(set) var colorMode: MacPDFColorMode = .original
     private var applyingFit = false
     private var viewportWidth: CGFloat = 1180
     private var suppressPositionEvents = false
@@ -1025,6 +1071,16 @@ private final class MacPDFReaderController: NSObject {
         fitMode = mode
         applyFit()
         publishPosition()
+    }
+
+    func setColorMode(_ mode: MacPDFColorMode) {
+        guard mode != colorMode else { return }
+        let filter = mode.makeDisplayFilter()
+        // Apply to the PDF surface only. The selection action bar is a sibling view.
+        pdfView.wantsLayer = true
+        pdfView.backgroundColor = filter == nil ? .black : .white
+        pdfView.contentFilters = filter.map { [$0] } ?? []
+        colorMode = filter == nil ? .original : mode
     }
 
     private func spreadSize() -> CGSize? {
@@ -17637,7 +17693,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var funASRServerProcess: Process?
     private var funASRWarmupStarted = false
     private var funASRWarmGeneration = UUID()
-    private var readerHeaderView: NSView?
+    private let readerTitlebarAccessory = NSTitlebarAccessoryViewController()
     private var readerFooterView: NSView?
     private var readerChromeEventMonitor: Any?
     private var readerAPIAvailable = false
@@ -17671,7 +17727,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private let funASRPythonDefaultPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/SentenceReader/FunASR/.venv/bin/python")
     private let funASRWorkerDefaultPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/SentenceReader/FunASR/funasr_worker.py")
     private let funASRServerPort = 18081
-    private let bookTitleLabel = NSTextField(labelWithString: "Click 示例书")
     private let openBookButton = NSButton(title: "打开", target: nil, action: nil)
     private let libraryButton = NSButton(title: "书库", target: nil, action: nil)
     private let bookSwitcherButton = NSButton(title: "书籍", target: nil, action: nil)
@@ -18443,10 +18498,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func setReaderChromeVisible(_ visible: Bool) {
-        [readerHeaderView, readerFooterView].forEach { view in
-            view?.isHidden = !visible
-            view?.alphaValue = visible ? 1 : 0
+        let showReader = visible && libraryHomeWebView?.isHidden == true
+        let index = window.titlebarAccessoryViewControllers.firstIndex(of: readerTitlebarAccessory)
+        if showReader && index == nil {
+            window.addTitlebarAccessoryViewController(readerTitlebarAccessory)
+        } else if !showReader, let index {
+            window.removeTitlebarAccessoryViewController(at: index)
         }
+        window.titlebarAppearsTransparent = !showReader
+        window.titleVisibility = showReader ? .visible : .hidden
+        if showReader { window.title = currentBookEntry?.title ?? "Click" }
+        readerFooterView?.isHidden = !showReader
     }
 
     private func makeNotesRail() -> NSVisualEffectView {
@@ -18542,14 +18604,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func configureReaderChromeButton(_ button: NSButton) {
-        button.bezelStyle = .texturedRounded
-        button.controlSize = .regular
+        button.bezelStyle = .accessoryBarAction
+        button.controlSize = .small
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleProportionallyDown
-        button.contentTintColor = .white
+        button.contentTintColor = .labelColor
         button.setContentHuggingPriority(.required, for: .horizontal)
-        button.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        button.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 20).isActive = true
     }
 
     private func configureReaderChromeButton(
@@ -18647,7 +18709,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private func hideMainLibraryForReading() {
         libraryHomeWebView?.isHidden = true
         mainTitlebarDragView?.isHidden = true
-        window.title = "Click"
         setReaderChromeVisible(true)
     }
 
@@ -18929,6 +18990,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
 
         pdfReader = MacPDFReaderController()
+        let savedPDFColors = UserDefaults.standard.string(forKey: MacPDFColorMode.preferenceKey) ?? ""
+        pdfReader.setColorMode(MacPDFColorMode(rawValue: savedPDFColors) ?? .original)
         pdfReader.view.isHidden = true
         pdfReader.onPositionChanged = { [weak self] locator in
             self?.savePDFReadingPosition(locator)
@@ -18973,17 +19036,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor.black.cgColor
         configureReadingTTSControls()
-
-        let header = WindowDragView()
-        header.wantsLayer = true
-        header.layer?.backgroundColor = NSColor(
-            calibratedWhite: 0.035,
-            alpha: 0.88
-        ).cgColor
-
-        bookTitleLabel.font = NSFont(name: "Microsoft YaHei", size: 14) ?? NSFont.systemFont(ofSize: 14, weight: .semibold)
-        bookTitleLabel.textColor = .white
-        bookTitleLabel.lineBreakMode = .byTruncatingTail
 
         openBookButton.target = self
         openBookButton.action = #selector(openBookPanel(_:))
@@ -19112,24 +19164,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             symbolName: "ellipsis",
             accessibilityLabel: "更多"
         )
-        bookTitleLabel.font = NSFont(name: "Microsoft YaHei", size: 15) ?? NSFont.systemFont(ofSize: 15, weight: .semibold)
-
-        let headerStack = NSStackView(
-            views: [
-                libraryButton,
-                bookTitleLabel,
-                WindowDragView(),
-                readingTTSButton,
-                contentsButton,
-                notesButton,
-                pdfAreaButton,
-                settingsButton,
-                readerMoreButton,
-            ]
+        configureReaderChromeButton(
+            readingTTSButton,
+            symbolName: "speaker.wave.2",
+            accessibilityLabel: "朗读"
         )
-        headerStack.orientation = .horizontal
-        headerStack.alignment = .centerY
-        headerStack.spacing = 14
+        let titlebarButtons = NSStackView(views: [
+            libraryButton, readingTTSButton, contentsButton, notesButton,
+            pdfAreaButton, settingsButton, readerMoreButton,
+        ])
+        titlebarButtons.orientation = .horizontal
+        titlebarButtons.alignment = .centerY
+        titlebarButtons.spacing = 3
+        titlebarButtons.translatesAutoresizingMaskIntoConstraints = false
+
+        // AppKit controls the title bar height, including its reveal in full screen.
+        // The accessory width leaves room for format-specific controls when switching books.
+        let accessoryView = NSView(frame: NSRect(x: 0, y: 0, width: 224, height: 20))
+        accessoryView.addSubview(titlebarButtons)
+        NSLayoutConstraint.activate([
+            titlebarButtons.trailingAnchor.constraint(equalTo: accessoryView.trailingAnchor, constant: -8),
+            titlebarButtons.centerYAnchor.constraint(equalTo: accessoryView.centerYAnchor),
+        ])
+        readerTitlebarAccessory.layoutAttribute = .right
+        readerTitlebarAccessory.view = accessoryView
 
         let footer = NSVisualEffectView()
         footer.material = .hudWindow
@@ -19156,7 +19214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         titlebarDragView.wantsLayer = true
         titlebarDragView.layer?.backgroundColor = NSColor.black.cgColor
 
-        [header, headerStack, webView, comicReader.webView, pdfReader.view, notesRail, footer, footerStack, ttsPlayer, libraryWebView, titlebarDragView].forEach {
+        [webView, comicReader.webView, pdfReader.view, notesRail, footer, footerStack, ttsPlayer, libraryWebView, titlebarDragView].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
         }
         notesRailWidthConstraint = notesRail.widthAnchor.constraint(equalToConstant: 0)
@@ -19166,8 +19224,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         root.addSubview(comicReader.webView)
         root.addSubview(pdfReader.view)
         root.addSubview(notesRail)
-        root.addSubview(header)
-        header.addSubview(headerStack)
         root.addSubview(footer)
         footer.addSubview(footerStack)
         root.addSubview(ttsPlayer)
@@ -19194,31 +19250,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         ttsPlayerMinimumWidthConstraint.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: root.topAnchor),
-            header.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            header.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            header.heightAnchor.constraint(equalToConstant: 48),
-
-            headerStack.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 72),
-            headerStack.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -14),
-            headerStack.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-
-            webView.topAnchor.constraint(equalTo: header.bottomAnchor),
+            webView.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor),
             webView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: notesRail.leadingAnchor),
             readerWebViewBottomConstraint!,
 
-            comicReader.webView.topAnchor.constraint(equalTo: header.bottomAnchor),
+            comicReader.webView.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor),
             comicReader.webView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             comicReader.webView.trailingAnchor.constraint(equalTo: notesRail.leadingAnchor),
             comicReader.webView.bottomAnchor.constraint(equalTo: footer.topAnchor),
 
-            pdfReader.view.topAnchor.constraint(equalTo: header.bottomAnchor),
+            pdfReader.view.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor),
             pdfReader.view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             pdfReader.view.trailingAnchor.constraint(equalTo: notesRail.leadingAnchor),
             pdfReader.view.bottomAnchor.constraint(equalTo: footer.topAnchor),
 
-            notesRail.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
+            notesRail.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 4),
             notesRail.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             notesRail.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -4),
             notesRailWidthConstraint,
@@ -19269,6 +19316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.styleMask.insert(.fullSizeContentView)
+        window.collectionBehavior.insert(.fullScreenPrimary)
         window.isMovableByWindowBackground = true
         window.acceptsMouseMovedEvents = true
         window.isRestorable = !isAutomatedAcceptanceMode
@@ -19286,7 +19334,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         libraryWebView.isHidden = true
         mainTitlebarDragView = titlebarDragView
         titlebarDragView.isHidden = true
-        readerHeaderView = header
         readerFooterView = footer
         setReaderChromeVisible(false)
         if isAutomatedAcceptanceMode {
@@ -19522,9 +19569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let chapter = chapterTitles.indices.contains(chapterIndex)
             ? chapterTitles[chapterIndex]
             : "第 \(chapterIndex + 1) 章"
-        let title =
-            currentBookEntry?.title
-            ?? bookTitleLabel.stringValue
+        let title = currentBookEntry?.title ?? "Click"
         let playPauseTitle: String
         switch snapshot.state {
         case .paused:
@@ -20480,7 +20525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         EPUBTextRuntimeNormalizer.normalizeMarkup(in: bookRoot)
 
         currentBookEntry = entry
-        bookTitleLabel.stringValue = entry.title
+        if libraryHomeWebView?.isHidden == true { window.title = entry.title }
         bookSwitcherButton.title = bookEntries.count > 1 ? "书籍(\(bookEntries.count))" : "书籍"
         refreshLibraryWindow()
         bookRootURL = bookRoot
@@ -20622,7 +20667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         pdfPositionSaveWorkItem = nil
         lastQueuedPDFPositionSignature = nil
         suppressPDFPositionSave = true
-        bookTitleLabel.stringValue = entry.title
+        if libraryHomeWebView?.isHidden == true { window.title = entry.title }
         bookSwitcherButton.title = bookEntries.count > 1 ? "书籍(\(bookEntries.count))" : "书籍"
         refreshLibraryWindow()
         isPDFReadingMode = true
@@ -20888,6 +20933,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             addReaderSettingItem("适合高度", action: "pdfFitHeight", to: menu, isOn: pdfReader.fitMode == .height)
             addReaderSettingItem("适合宽度", action: "pdfFitWidth", to: menu, isOn: pdfReader.fitMode == .width)
             menu.addItem(.separator())
+            for colors in MacPDFColorMode.allCases {
+                addReaderSettingItem(colors.title, action: colors.rawValue, to: menu, isOn: pdfReader.colorMode == colors)
+            }
+            menu.addItem(.separator())
             addReaderSettingItem(
                 pdfReader.pdfView.areaSelectionMode ? "关闭区域批注" : "扫描页区域批注",
                 action: "pdfArea",
@@ -20953,6 +21002,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     @objc private func changeReaderSetting(_ sender: NSMenuItem) {
         guard let action = sender.representedObject as? String else {
+            return
+        }
+        if isPDFReadingMode, let colors = MacPDFColorMode(rawValue: action) {
+            pdfReader.setColorMode(colors)
+            UserDefaults.standard.set(pdfReader.colorMode.rawValue, forKey: MacPDFColorMode.preferenceKey)
+            statusLabel.stringValue = "PDF 配色 · \(pdfReader.colorMode.title)"
             return
         }
         switch action {
@@ -22546,7 +22601,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     @objc private func showBookSwitcherFromMenu(_ sender: NSMenuItem) {
-        showBookSwitcher(bookSwitcherButton)
+        showBookSwitcher(readerMoreButton)
     }
 
     @objc private func showVocabularyFromMenu(_ sender: NSMenuItem) {

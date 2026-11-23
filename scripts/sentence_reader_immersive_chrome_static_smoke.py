@@ -8,35 +8,23 @@ ROOT = Path(__file__).resolve().parents[1]
 SWIFT = ROOT / "Probe" / "NativeSentenceReader" / "SentenceReaderNative.swift"
 
 MARKERS = [
-    "readerHeaderView",
-    "readerFooterView",
-    "readerChromeEventMonitor",
-    "installReaderChromeMonitor",
-    "revealReaderChromeTemporarily",
-    "scheduleReaderChromeAutoHide",
+    "readerTitlebarAccessory.layoutAttribute = .right",
+    "window.addTitlebarAccessoryViewController(readerTitlebarAccessory)",
+    "window.removeTitlebarAccessoryViewController(at: index)",
     "setReaderChromeVisible(false)",
-    "let header = WindowDragView()",
-    "WindowDragView(),\n                readingTTSButton,\n                contentsButton,",
-    "event.clickCount == 2",
-    "window?.performZoom(nil)",
-    ".mouseMoved",
-    "mouseLocationOutsideOfEventStream",
-    "titlebarAppearsTransparent = true",
+    "installReaderChromeMonitor",
+    "titlebarAppearsTransparent",
     ".fullSizeContentView",
-    "window.acceptsMouseMovedEvents = true",
-    "webView.topAnchor.constraint(equalTo: root.topAnchor)",
-    "webView.bottomAnchor\n            .constraint(\n                equalTo: root.bottomAnchor",
-    "comicReader.webView.topAnchor.constraint(equalTo: root.topAnchor)",
-    "comicReader.webView.bottomAnchor.constraint(equalTo: root.bottomAnchor)",
-    "pdfReader.view.topAnchor.constraint(equalTo: root.topAnchor)",
-    "pdfReader.view.bottomAnchor.constraint(equalTo: root.bottomAnchor)",
+    "readerWebViewBottomConstraint!",
     'symbolName: "books.vertical.fill"',
     'symbolName: "list.bullet"',
     'symbolName: "textformat.size"',
     "notesRailWidthConstraint = notesRail.widthAnchor.constraint(equalToConstant: 0)",
     "notesRail.isHidden = true",
-    "notesRail.topAnchor.constraint(equalTo: header.bottomAnchor",
     "notesRail.bottomAnchor.constraint(equalTo: footer.topAnchor",
+] + [
+    f"{view}.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor"
+    for view in ["webView", "comicReader.webView", "pdfReader.view", "notesRail"]
 ]
 
 
@@ -50,7 +38,9 @@ def main() -> int:
         print(f"immersive chrome static FAIL missing_markers={missing}")
         return 1
     forbidden = [
-        "webView.topAnchor.constraint(equalTo: header.bottomAnchor)",
+        "readerHeaderView",
+        "revealReaderChromeTemporarily",
+        "scheduleReaderChromeAutoHide",
         "readerWebViewBottomConstraint?.constant = visible ? -80 : -4",
     ]
     present = [marker for marker in forbidden if marker in text]
