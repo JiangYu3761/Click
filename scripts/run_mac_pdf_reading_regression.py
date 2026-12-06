@@ -1,6 +1,7 @@
 """Exercise the native PDF reader; pass ClickLocalVoice to include real offline playback."""
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,8 +19,10 @@ with tempfile.TemporaryDirectory() as directory:
         "CFBundleIdentifier": "local.click.pdf-regression", "CFBundleExecutable": "ReaderProbe",
         "CFBundlePackageType": "APPL",
     }))
+    (contents / "Resources").mkdir()
+    shutil.copytree(root / "assets/word-parts", contents / "Resources/word-parts")
+    shutil.copyfile(root / "fixtures/click-pdf-ratio.pdf", contents / "Resources/click-pdf-ratio.pdf")
     if len(sys.argv) == 2:
-        (contents / "Resources").mkdir()
         (contents / "Resources/ClickLocalVoice").symlink_to(Path(sys.argv[1]).resolve())
     binary = contents / "MacOS/ReaderProbe"
     subprocess.run(["xcrun", "swiftc", "-parse-as-library", str(probe), "-o", str(binary)], check=True)

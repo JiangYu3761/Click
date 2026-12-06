@@ -1,0 +1,26 @@
+English morphological decompositions from the Linxie / Fixie English Morpheme
+Segmentation Dataset, by Rodrigo L. Mirco, based on MorphyNet (Batsuren et al.)
+and English Wiktionary contributors. Retrieved 2026-12-06.
+https://ling.fixie.tools/morphology/data
+https://ling.fixie.tools/static/data/fixie-morpheme-segmentations.csv
+english.tsv keeps the word and underlying morphemes columns, converted to TSV.
+This adapted dataset is licensed CC BY-SA 3.0.
+https://creativecommons.org/licenses/by-sa/3.0/
+
+compounds.tsv contains contemporary English constituent boundaries. Word-level
+compound and inflection annotations adapted from SIGMORPHON 2022 Shared Task
+on Morpheme Segmentation (Batsuren et al., English Wiktionary contributors).
+https://github.com/sigmorphon/2022SegmentationST/tree/ac161e1107e423577e922b05f8c43c6ebad6722a/data
+https://creativecommons.org/licenses/by-sa/3.0/
+This adapted table uses selected English compound entries with two independent
+bases, their attested word forms, and editorial additions for common immediate
+constituents. Editorial boundaries describe present-day forms. In bridegroom,
+the historical second element was Old English guma. See Collins English Dictionary:
+https://www.collinsdictionary.com/dictionary/english/bridegroom
+
+glosses.tsv provides short Chinese dictionary senses and grammatical glosses.
+Source: Click's existing ECDICT index and https://github.com/skywind3000/ECDICT
+(ecdict.csv Git blob 0e527e22e0e0d22f012b0ed251a8dddd5891773b; MIT license).
+Entries are shortened for display; editorial affix explanations and word-sense
+choices are included. Specialized senses: https://dsl.ac.uk/entry/snd/chuck_n2
+and https://iupac.qmul.ac.uk/misc/glylp.html .

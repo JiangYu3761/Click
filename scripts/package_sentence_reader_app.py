@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import build_click_tts_runtime as tts_builder
 from build_mac_local_voice import build_local_voice
 import mac_update_distribution as updates
 
@@ -42,12 +43,9 @@ APP_ICON_NAME = "SentenceReader"
 TTS_RUNTIME = RESOURCES / "ClickTTSRuntime"
 TTS_RUNTIME_MANIFEST = TTS_RUNTIME / "runtime-manifest.json"
 TTS_HELPER = TTS_RUNTIME / "helper" / "click_tts_helper.py"
-EXPECTED_TTS_RUNTIME_MANIFEST_SHA256 = (
-    "e4c558c222f759a0730f398b2afe91bc7381e90f75a81443d502b6828ac7eb9b"
-)
-EXPECTED_TTS_HELPER_SHA256 = (
-    "a3de7a2adf43f6f6dc707dc8dccf7d4484f3f32fb74021cdfbdd3c31c21fb1a9"
-)
+PREVIOUS_TTS_RUNTIME_MANIFEST_SHA256 = "e4c558c222f759a0730f398b2afe91bc7381e90f75a81443d502b6828ac7eb9b"
+EXPECTED_TTS_RUNTIME_MANIFEST_SHA256 = "c119c83528ed256a2de144f024dd1680b9a42347854162b9d0d5d39baa22c722"
+EXPECTED_TTS_HELPER_SHA256 = "0bc72ecbbe99dac4ba44bc91c7ebe44157157c8f82a55550076af7effbeb2bd7"
 FROZEN_TTS_APP_CANDIDATES = (
     ROOT / "build" / "Click-Gate2C.app",
     ROOT / "build" / "Click-StageB.app",
@@ -94,32 +92,38 @@ def verify_frozen_tts_runtime(root: Path) -> dict[str, str]:
     return hashes
 
 
-def copy_frozen_tts_runtime() -> dict[str, str]:
-    source: Path | None = None
-    source_hashes: dict[str, str] | None = None
-    failures: list[str] = []
+def copy_frozen_tts_runtime(destination: Path = TTS_RUNTIME) -> dict[str, str]:
+    # The provider upgrade changes Python sources only. Rebuild from the locked
+    # wheels and preserve the exact signed native binaries from the approved base.
     for app in FROZEN_TTS_APP_CANDIDATES:
-        candidate = app / "Contents" / "Resources" / "ClickTTSRuntime"
-        try:
-            hashes = verify_frozen_tts_runtime(candidate)
-        except RuntimeError as error:
-            failures.append(f"{candidate}: {error}")
-            continue
-        source = candidate
-        source_hashes = hashes
-        break
-    if source is None or source_hashes is None:
-        detail = "\n".join(failures) or "no frozen candidates were found"
-        raise RuntimeError(
-            "No verified frozen Microsoft TTS runtime is available; refusing "
-            "to package a Click build without playback.\n" + detail
-        )
-    if TTS_RUNTIME.exists():
-        shutil.rmtree(TTS_RUNTIME)
-    shutil.copytree(source, TTS_RUNTIME)
-    if verify_frozen_tts_runtime(TTS_RUNTIME) != source_hashes:
-        raise RuntimeError("Copied Microsoft TTS runtime differs from its frozen source")
-    return source_hashes
+        source = app / "Contents/Resources/ClickTTSRuntime"
+        manifest = source / "runtime-manifest.json"
+        if manifest.is_file() and sha256_file(manifest) == PREVIOUS_TTS_RUNTIME_MANIFEST_SHA256:
+            break
+    else:
+        raise RuntimeError("The previously signed Click speech runtime is required for the native dependencies")
+
+    entries = {entry["path"]: entry for entry in json.loads(manifest.read_bytes())["files"]}
+    tts_builder.build(destination, ROOT)
+    try:
+        macho_signatures = {bytes.fromhex(value) for value in ("cffaedfe", "feedfacf", "cafebabe", "bebafeca")}
+        for path in destination.rglob("*"):
+            if not path.is_file():
+                continue
+            with path.open("rb") as handle:
+                magic = handle.read(4)
+            if magic not in macho_signatures:
+                continue
+            relative = path.relative_to(destination).as_posix()
+            signed_binary = source / relative
+            if signed_binary.is_symlink() or sha256_file(signed_binary) != entries[relative]["sha256"]:
+                raise RuntimeError(f"Click speech dependency signature differs from the frozen build: {relative}")
+            shutil.copy2(signed_binary, path)
+        tts_builder.generate_manifest(destination, ROOT)
+        return verify_frozen_tts_runtime(destination)
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
 
 
 def resolve_codesign_identity() -> str:
@@ -499,6 +503,7 @@ def main() -> int:
 
     updates.embed_sparkle(APP, sparkle)
     copy_reader_runtime()
+    shutil.copytree(ROOT / "assets/word-parts", RESOURCES / "word-parts")
     build_local_voice(RESOURCES / "ClickLocalVoice", ROOT / "build/mac-local-voice-downloads")
     frozen_tts_hashes = copy_frozen_tts_runtime()
     icon_ready = ensure_app_icon()
@@ -547,8 +552,8 @@ def main() -> int:
             },
         ],
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "0.1.11",
-        "CFBundleVersion": "12",
+        "CFBundleShortVersionString": "0.1.14",
+        "CFBundleVersion": "15",
         "DTPlatformName": "maccatalyst",
         "LSMinimumSystemVersion": "14.0",
         "LSApplicationCategoryType": "public.app-category.productivity",

@@ -643,6 +643,16 @@ private final class ClickPDFView: PDFView {
     private var secondaryClickPreservesSelection = false
     private var pendingWordLookupWorkItem: DispatchWorkItem?
 
+    override func mouseMoved(with event: NSEvent) {
+        let area = areaOfInterest(forMouse: event)
+        if area.contains(.pageArea), area.subtracting([.pageArea, .textArea]).isEmpty {
+            // PDFKit can still draw a time-detector overlay on plain text when detection is off.
+            setCursorFor(area)
+            return
+        }
+        super.mouseMoved(with: event)
+    }
+
     override func scrollWheel(with event: NSEvent) {
         guard discretePagingEnabled, scrollsOverflow?(event) != true else {
             super.scrollWheel(with: event)
@@ -796,10 +806,7 @@ private final class ClickPDFView: PDFView {
             return
         }
         guard currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false else { return }
-        guard let wordSelection = page.selectionForWord(at: pagePoint),
-              let word = wordSelection.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-              word.range(of: #"^[A-Za-z][A-Za-z'-]*$"#, options: .regularExpression) != nil
-        else {
+        guard let word = lookupWord(at: pagePoint, on: page) else {
             onChromeToggle?()
             return
         }
@@ -810,7 +817,27 @@ private final class ClickPDFView: PDFView {
             self?.onWordClicked?(word, context)
         }
         pendingWordLookupWorkItem = lookup
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: lookup)
+        DispatchQueue.main.async(execute: lookup)
+    }
+
+    private static let englishWord = try! NSRegularExpression(
+        pattern: #"(?<![\p{Latin}\p{N}_])[A-Za-z]+(?:[-'][A-Za-z]+)*(?![\p{Latin}\p{N}_])"#
+    )
+
+    private func lookupWord(at point: NSPoint, on page: PDFPage) -> String? {
+        // A smart word selection can return a time on a different line. Hit-test
+        // only the words on the line under the pointer, using PDFKit's text ranges.
+        guard let line = page.selectionForLine(at: point), let text = page.string else { return nil }
+        let textLength = (text as NSString).length
+        for index in 0..<line.numberOfTextRanges(on: page) {
+            let lineRange = line.range(at: index, on: page)
+            guard lineRange.location != NSNotFound, NSMaxRange(lineRange) <= textLength else { continue }
+            for match in Self.englishWord.matches(in: text, range: lineRange) {
+                guard let word = page.selection(for: match.range), word.bounds(for: page).contains(point) else { continue }
+                return word.string
+            }
+        }
+        return nil
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -2103,9 +2130,27 @@ private final class LookupActionTarget: NSObject {
         super.init()
     }
 
-    @objc func invokeLookupAction(_ sender: NSButton) {
+    @objc func invokeLookupAction(_ sender: Any) {
         action()
     }
+}
+
+private final class WordLookupPopover: NSPopover, NSPopoverDelegate {
+    var explanation: NSPopover?
+    var targets: [LookupActionTarget] = []
+    var didClose: (() -> Void)?
+
+    func popoverDidClose(_ notification: Notification) {
+        explanation?.close()
+        explanation = nil
+        targets.removeAll()
+        didClose?()
+        didClose = nil
+    }
+}
+
+private final class LookupContentView: NSView {
+    override var isFlipped: Bool { true }
 }
 
 private enum LookupPronunciation {
@@ -2151,6 +2196,111 @@ private enum LookupPronunciation {
     }
 }
 
+private enum LookupWordParts {
+    private static let entries = loadTable("english")
+    private static let compounds = loadTable("compounds")
+    static let dictionary = loadTable("glosses")
+
+    static func prepare() {
+        _ = entries
+        _ = compounds
+        _ = dictionary
+    }
+
+    private static func loadTable(_ name: String) -> [String: String] {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "tsv", subdirectory: "word-parts"),
+              let data = try? String(contentsOf: url, encoding: .utf8) else { return [:] }
+        var result: [String: String] = [:]
+        for line in data.split(separator: "\n") {
+            let fields = line.split(separator: "\t", maxSplits: 1)
+            if fields.count == 2 { result[String(fields[0])] = String(fields[1]) }
+        }
+        return result
+    }
+
+    private static let compoundGlosses = [
+        "bride": "新娘", "groom": "新郎", "maid": "少女", "tooth": "牙齿", "brush": "刷子",
+        "sun": "太阳", "flower": "花", "news": "新闻", "paper": "纸", "book": "书",
+        "shelf": "架子", "note": "笔记", "shop": "商店", "bed": "床", "room": "房间",
+        "rain": "雨", "coat": "外套", "class": "班级", "school": "学校", "teacher": "教师",
+        "foot": "脚", "ball": "球", "home": "家", "work": "工作", "black": "黑色",
+        "bird": "鸟", "week": "星期", "end": "末尾", "light": "光", "moon": "月亮",
+        "-s-": "连接成分", "-s": "屈折词尾", "'s": "所有格"
+    ]
+
+    struct Part {
+        let form: String
+        let hint: String
+    }
+
+    private static let historical: [String: [Part]] = [
+        "transport": [Part(form: "trans-", hint: "前缀，跨越"), Part(form: "port", hint: "词根，携带")],
+        "portable": [Part(form: "port", hint: "词根，携带"), Part(form: "-able", hint: "后缀，可……的")],
+        "export": [Part(form: "ex-", hint: "前缀，向外"), Part(form: "port", hint: "词根，携带")],
+        "import": [Part(form: "im-", hint: "前缀，向内"), Part(form: "port", hint: "词根，携带")],
+        "predict": [Part(form: "pre-", hint: "前缀，预先"), Part(form: "dict", hint: "词根，说")],
+        "inspect": [Part(form: "in-", hint: "前缀，向内"), Part(form: "spect", hint: "词根，看")],
+        "rewrite": [Part(form: "re-", hint: "前缀，重新"), Part(form: "write", hint: "词基，写")],
+        "biology": [Part(form: "bio-", hint: "组合形式，生命"), Part(form: "-logy", hint: "组合形式，学科")],
+    ]
+    private static let glosses = [
+        "un-": "不；逆转", "re-": "再、重新", "-ing": "动词的 -ing 形式",
+        "-ation": "行为、过程或结果", "-ful": "充满或具有",
+        "believe": "相信", "happy": "快乐", "read": "读", "kind": "友善",
+        "use": "使用", "nation": "国家", "thank": "感谢", "spirit": "精神",
+        "inter-": "在……之间", "mis-": "错误地", "pre-": "预先",
+        "-able": "能……的", "-less": "缺少……的", "-ness": "性质或状态",
+        "-ment": "行为、结果或状态", "-ity": "性质或状态"
+    ]
+
+    static func analysis(for word: String) -> [Part] {
+        let key = word.lowercased().replacingOccurrences(of: "’", with: "'")
+        func compoundParts(_ entry: String) -> [Part] {
+            entry.components(separatedBy: " + ").map { Part(form: $0, hint: compoundGlosses[$0] ?? dictionary[$0] ?? "释义待补") }
+        }
+        if let entry = compounds[key] { return compoundParts(entry) }
+        if key.hasSuffix("'s"), let entry = compounds[String(key.dropLast(2))] {
+            return compoundParts(entry + " + 's")
+        }
+        if let parts = historical[key] { return parts }
+        guard let entry = entries[key] else { return [] }
+        return entry.components(separatedBy: " + ").flatMap { part -> [Part] in
+            if let compound = compounds[part] { return compoundParts(compound) }
+            if let parts = historical[part] { return parts }
+            if part == "un-" && key == "unbelievable" { return [Part(form: part, hint: "前缀，不")] }
+            let role = part.hasSuffix("-") ? "前缀" : (part.hasPrefix("-") ? "后缀" : "词基")
+            return [Part(form: part, hint: role + "，" + (glosses[part] ?? dictionary[part] ?? "释义待补"))]
+        }
+    }
+
+    static func breakdown(_ parts: [Part]) -> String {
+        parts.map { part in
+            var gloss = part.hint
+            for role in ["前缀，", "词根，", "词基，", "后缀，", "组合形式，"] where gloss.hasPrefix(role) {
+                gloss.removeFirst(role.count)
+                break
+            }
+            return "\(part.form)（\(gloss)）"
+        }.joined(separator: " + ")
+    }
+
+}
+
+private enum EnglishReaderVoice: String, CaseIterable {
+    case maple, sol, vale
+    static let preference = "click.englishLocalReaderVoice"
+    static var selected: Self {
+        Self(rawValue: UserDefaults.standard.string(forKey: preference) ?? "") ?? .maple
+    }
+    var title: String {
+        switch self {
+        case .maple: return "Maple · 美式"
+        case .sol: return "Sol · 美式"
+        case .vale: return "Vale · 英式"
+        }
+    }
+}
+
 private final class LocalReaderSpeech {
     private let runtime: URL?
     private let systemSpeech = AVSpeechSynthesizer()
@@ -2175,7 +2325,8 @@ private final class LocalReaderSpeech {
     func speak(_ input: String, chinese: Bool, status: @escaping (String) -> Void) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        let key = (chinese ? "zh:" : "en:") + text
+        let voice = EnglishReaderVoice.selected
+        let key = (chinese ? "zh:" : voice.rawValue + ":") + text
         // An additional tap while the first audio is being prepared shares that request.
         if pendingKey == key { return }
         stop()
@@ -2194,7 +2345,7 @@ private final class LocalReaderSpeech {
             try FileManager.default.removeItem(at: inputURL)
             process.executableURL = runtime.appendingPathComponent("click-speak")
             process.currentDirectoryURL = runtime.appendingPathComponent("model")
-            process.arguments = [chinese ? "zh" : "en", output.path]
+            process.arguments = [chinese ? "zh" : voice.rawValue, output.path]
             process.standardInput = handle
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
@@ -3607,7 +3758,8 @@ private enum ClickTTSGate0Contract {
     static let disclosureDefaultsKey = "Click.EdgeTTS.Disclosure.edge-online-2026-07-v1"
     static let expectedRuntimeID = "click-edge-tts-cpython311-macos-arm64-v1"
     static let expectedPythonVersion = "3.11.15"
-    static let expectedEdgeTTSVersion = "7.2.8"
+    static let expectedEdgeTTSVersion = "7.4.1"
+    static let previousEdgeTTSVersion = "7.2.8"
     static let helperRelativePath = "helper/click_tts_helper.py"
     static let pythonRelativePath = "python/bin/python3.11"
     static let cacheNamespace = "reading-v2/probe-v1"
@@ -3691,7 +3843,8 @@ private enum ClickTTSGate0Contract {
         text: String,
         voice: String,
         cacheContext: [String: String] = defaultCacheContext,
-        synthesisSettings: [String: String] = synthesis
+        synthesisSettings: [String: String] = synthesis,
+        edgeTTSVersion: String = expectedEdgeTTSVersion
     ) throws -> (key: String, textHash: String) {
         let textHash = sha256(Data(text.utf8))
         let generationParamsHash = sha256(
@@ -3701,7 +3854,7 @@ private enum ClickTTSGate0Contract {
         material["normalized_text_hash"] = textHash
         material["backend_id"] = "edge_online"
         material["voice_id"] = voice
-        material["edge_tts_client_version"] = expectedEdgeTTSVersion
+        material["edge_tts_client_version"] = edgeTTSVersion
         material["generation_params_hash"] = generationParamsHash
         return (sha256(try canonicalJSON(material)), textHash)
     }
@@ -3723,7 +3876,7 @@ private enum ClickTTSGate0Contract {
             return false
         }
         return identity.textHash == "becee1b4696910aeff85a1fee3b6b0036f1d5388bd97d099ed3ce37784e341fd"
-            && identity.key == "dc04ad55f650b91ac50dee394049a6a23fece10f23bc708f574c90fdf8731cd8"
+            && identity.key == "313b484b1ed3fb71df9ace743e16df9abc7fb43528aee1f7f2c3f5681d596612"
     }
 }
 
@@ -3863,14 +4016,16 @@ private enum ClickTTSGate0Cache {
         cacheContext: [String: String] =
             ClickTTSGate0Contract.defaultCacheContext,
         synthesisSettings: [String: String] =
-            ClickTTSGate0Contract.synthesis
+            ClickTTSGate0Contract.synthesis,
+        edgeTTSVersion: String = ClickTTSGate0Contract.expectedEdgeTTSVersion
     ) -> ClickTTSGate0CachedArtifact? {
         guard ClickTTSGate0Contract.validateGoldenVector(),
               let identity = try? ClickTTSGate0Contract.cacheIdentity(
                 text: text,
                 voice: voice,
                 cacheContext: cacheContext,
-                synthesisSettings: synthesisSettings
+                synthesisSettings: synthesisSettings,
+                edgeTTSVersion: edgeTTSVersion
               )
         else {
             return nil
@@ -3914,7 +4069,7 @@ private enum ClickTTSGate0Cache {
               manifest["fixture_id"] as? String == cacheContext["fixture_id"],
               manifest["chapter_locator"] as? String == cacheContext["chapter_locator"],
               manifest["locator_range"] as? String == cacheContext["locator_range"],
-              manifest["edge_tts_version"] as? String == ClickTTSGate0Contract.expectedEdgeTTSVersion,
+              manifest["edge_tts_version"] as? String == edgeTTSVersion,
               manifest["audio_file"] as? String == urls.audio.lastPathComponent,
               manifest["metadata_file"] as? String == urls.metadata.lastPathComponent,
               (manifest["audio_bytes"] as? NSNumber)?.intValue == audioSize,
@@ -5132,11 +5287,13 @@ private final class ClickTTSGate0ProbeController: NSObject, AVAudioPlayerDelegat
                 }
                 return
             }
-            if let cached = ClickTTSGate0Cache.load(
-                text: text,
-                voice: voice,
-                cacheContext: requestContext.cacheContext
-            ) {
+            let cachedPreview = ClickTTSGate0Cache.load(
+                text: text, voice: voice, cacheContext: requestContext.cacheContext
+            ) ?? ClickTTSGate0Cache.load(
+                text: text, voice: voice, cacheContext: requestContext.cacheContext,
+                edgeTTSVersion: ClickTTSGate0Contract.previousEdgeTTSVersion
+            )
+            if let cached = cachedPreview {
                 if let gate2ANState {
                     guard gate2ANState.expectedSource == "cache" else {
                         DispatchQueue.main.async {
@@ -5988,8 +6145,10 @@ private final class ClickTTSGate0ProbeController: NSObject, AVAudioPlayerDelegat
                 baseReadable = "Click 私有语音运行时版本不匹配"
             case "internal_error":
                 baseReadable = "Click 在线语音内部失败，已安全退出 helper"
+            case "service_access_denied":
+                baseReadable = "Microsoft 在线语音服务拒绝连接，请检查 Click 更新后重试"
             case "invalid_voice_or_request":
-                baseReadable = "当前在线声音不可用"
+                baseReadable = "当前在线声音或请求不可用"
             case "disclosure_required":
                 baseReadable = "需要重新确认在线语音说明"
             case "canceled":
@@ -7706,13 +7865,67 @@ enum ReadingParagraphNavigator {
         guard targetIndex >= 0 else {
             return nil
         }
-        let targetIdentity = identity(for: sentences[targetIndex])
-        while targetIndex > 0,
-              identity(for: sentences[targetIndex - 1])
+        return paragraphStart(in: sentences, at: targetIndex)
+    }
+
+    private static func paragraphStart(
+        in sentences: [ReadingSentence], at index: Int
+    ) -> ReadingSentence {
+        var index = index
+        let targetIdentity = identity(for: sentences[index])
+        while index > 0,
+              identity(for: sentences[index - 1])
                 == targetIdentity {
-            targetIndex -= 1
+            index -= 1
         }
-        return sentences[targetIndex]
+        return sentences[index]
+    }
+
+    static func adjacentParagraph(
+        from sentence: ReadingSentence,
+        direction: Int,
+        document: ReadingDocument,
+        loadChapter: @escaping (Int, @escaping (Result<ReadingChapter, Error>) -> Void) -> Void,
+        completion: @escaping (Result<ReadingSentence?, Error>) -> Void
+    ) {
+        guard direction == -1 || direction == 1 else {
+            completion(.failure(ReadingSpeechBlockBuilderError.invalidStart))
+            return
+        }
+        func visit(_ index: Int) {
+            guard document.chapters.indices.contains(index) else {
+                completion(.success(nil))
+                return
+            }
+            loadChapter(index) { result in
+                switch result {
+                case let .failure(error):
+                    completion(.failure(error))
+                case let .success(chapter):
+                    guard chapter.descriptor == document.chapters[index] else {
+                        completion(.failure(ReadingSpeechBlockBuilderError.chapterMismatch))
+                        return
+                    }
+                    if index == sentence.chapterIndex {
+                        guard chapter.sentences.indices.contains(sentence.index),
+                              chapter.sentences[sentence.index].locator == sentence.locator else {
+                            completion(.failure(ReadingSpeechBlockBuilderError.invalidStart))
+                            return
+                        }
+                        if let target = adjacent(in: chapter.sentences, from: sentence.locator, direction: direction) {
+                            completion(.success(target))
+                            return
+                        }
+                    } else if let first = chapter.sentences.first {
+                        let target = direction > 0 ? first : paragraphStart(in: chapter.sentences, at: chapter.sentences.count - 1)
+                        completion(.success(target))
+                        return
+                    }
+                    visit(index + direction)
+                }
+            }
+        }
+        visit(sentence.chapterIndex)
     }
 
     private static func identity(
@@ -8466,14 +8679,25 @@ struct ReadingSpeechEngineIdentity: Equatable {
     var helperSHA256: String
     var engineRevision: String
 
-    static let product = ReadingSpeechEngineIdentity(
+    static let previousProduct = ReadingSpeechEngineIdentity(
         backendID: "edge_online",
-        edgeTTSVersion: ClickTTSGate0Contract.expectedEdgeTTSVersion,
+        edgeTTSVersion: ClickTTSGate0Contract.previousEdgeTTSVersion,
         runtimeID: ClickTTSGate0Contract.expectedRuntimeID,
         runtimeManifestSHA256:
             "e4c558c222f759a0730f398b2afe91bc7381e90f75a81443d502b6828ac7eb9b",
         helperSHA256:
             "a3de7a2adf43f6f6dc707dc8dccf7d4484f3f32fb74021cdfbdd3c31c21fb1a9",
+        engineRevision: "click-edge-online-engine-v1"
+    )
+
+    static let product = ReadingSpeechEngineIdentity(
+        backendID: "edge_online",
+        edgeTTSVersion: ClickTTSGate0Contract.expectedEdgeTTSVersion,
+        runtimeID: ClickTTSGate0Contract.expectedRuntimeID,
+        runtimeManifestSHA256:
+            "c119c83528ed256a2de144f024dd1680b9a42347854162b9d0d5d39baa22c722",
+        helperSHA256:
+            "0bc72ecbbe99dac4ba44bc91c7ebe44157157c8f82a55550076af7effbeb2bd7",
         engineRevision: "click-edge-online-engine-v1"
     )
 }
@@ -9274,8 +9498,27 @@ final class ReadingV2AudioCache: ReadingSpeechCaching {
     func load(
         _ request: ReadingSpeechGenerationRequest
     ) -> ReadingSpeechCachedBlock? {
+        matchingEntry(for: request)?.cached
+    }
+
+    func matchingEntry(
+        for request: ReadingSpeechGenerationRequest
+    ) -> (request: ReadingSpeechGenerationRequest, cached: ReadingSpeechCachedBlock)? {
         operationLock.lock()
         defer { operationLock.unlock() }
+        if let cached = loadExact(request) { return (request, cached) }
+        guard request.engineIdentity == .product else { return nil }
+        // Older audio keeps its original key and manifest and undergoes the same validation.
+        let previous = ReadingSpeechGenerationRequest(
+            block: request.block, profile: request.profile, engineIdentity: .previousProduct
+        )
+        guard let cached = loadExact(previous) else { return nil }
+        return (previous, cached)
+    }
+
+    private func loadExact(
+        _ request: ReadingSpeechGenerationRequest
+    ) -> ReadingSpeechCachedBlock? {
         guard request.cacheKey.range(
             of: "^[0-9a-f]{64}$",
             options: .regularExpression
@@ -9514,7 +9757,7 @@ final class ReadingV2AudioCache: ReadingSpeechCaching {
         } catch {
             throw error
         }
-        guard let cached = load(request) else {
+        guard let cached = loadExact(request) else {
             try? removeCommitMarker(paths.manifest)
             throw ReadingSpeechGenerationError.cacheCommit
         }
@@ -10543,11 +10786,11 @@ struct NativeAudioPlaybackItem {
         request: ReadingSpeechGenerationRequest,
         cache: ReadingV2AudioCache
     ) {
-        guard let cached = cache.load(request) else {
+        guard let entry = cache.matchingEntry(for: request) else {
             return nil
         }
-        self.request = request
-        self.cached = cached
+        self.request = entry.request
+        self.cached = entry.cached
         self.cache = cache
     }
 
@@ -10866,7 +11109,10 @@ final class NativeAudioPlayer: NSObject, AVAudioPlayerDelegate {
         }
     }
 
-    func append(items newItems: [NativeAudioPlaybackItem]) throws {
+    func append(
+        items newItems: [NativeAudioPlaybackItem],
+        skippingEmptyChapters emptyChapters: Set<Int> = []
+    ) throws {
         precondition(Thread.isMainThread)
         guard acceptsAppends,
               !newItems.isEmpty,
@@ -10894,8 +11140,9 @@ final class NativeAudioPlayer: NSObject, AVAudioPlayerDelegate {
                 throw NativeAudioPlayerError.invalidSequence
             }
         } else {
-            guard appendedFirst.chapterIndex
-                    == existingLast.chapterIndex + 1,
+            let nextIndex = existingLast.chapterIndex + 1
+            guard appendedFirst.chapterIndex >= nextIndex,
+                  (nextIndex..<appendedFirst.chapterIndex).allSatisfy(emptyChapters.contains),
                   appendedFirst.chapterLocator
                     != existingLast.chapterLocator,
                   appendedFirst.startSentenceIndex == 0
@@ -12988,6 +13235,7 @@ enum Gate2CGenerationDiagnostics {
         "invalid_boundary",
         "invalid_request",
         "invalid_voice_or_request",
+        "service_access_denied",
         "network_unavailable",
         "protocol_error",
         "rate_limited",
@@ -15273,6 +15521,7 @@ final class ReadingTTSProductController {
     private var reachedEndOfDocument = false
     private var batch: Batch?
     private var playbackItems: [NativeAudioPlaybackItem] = []
+    private var emptyChaptersSinceLastBlock = Set<Int>()
     private var state: ReadingAudioSessionState = .idle
     private var currentLocator: String?
     private var bufferFailureMessage: String?
@@ -15575,19 +15824,6 @@ final class ReadingTTSProductController {
             : nil
     }
 
-    func adjacentParagraph(
-        from locator: String,
-        direction: Int
-    ) -> ReadingSentence? {
-        ReadingParagraphNavigator.adjacent(
-            in: playbackItems.flatMap {
-                $0.request.block.sentences
-            },
-            from: locator,
-            direction: direction
-        )
-    }
-
     var isQuiescentForVoicePreview: Bool {
         cancellationSettled
             && !pendingRequest
@@ -15619,6 +15855,7 @@ final class ReadingTTSProductController {
         recoverableFailureKind = nil
         player.stop()
         playbackItems.removeAll()
+        emptyChaptersSinceLastBlock.removeAll()
         state = .stopped
         invalidateGenerationAndCancel(
             intent: cancellationIntent
@@ -15777,6 +16014,22 @@ final class ReadingTTSProductController {
                 }
                 switch result {
                 case let .success(chapter):
+                    if chapter.sentences.isEmpty,
+                       cursor.sentenceIndex == 0,
+                       document.chapters.indices.contains(cursor.chapterIndex),
+                       document.chapters[cursor.chapterIndex] == chapter.descriptor {
+                        self.emptyChaptersSinceLastBlock.insert(cursor.chapterIndex)
+                        self.pendingRequest = false
+                        let nextIndex = cursor.chapterIndex + 1
+                        if document.chapters.indices.contains(nextIndex) {
+                            self.cursor = ReadingBufferCursor(chapterIndex: nextIndex, sentenceIndex: 0)
+                            self.pump()
+                        } else {
+                            self.cursor = nil
+                            self.finishPlanningAtEnd()
+                        }
+                        return
+                    }
                     do {
                         let planned = try ReadingBufferPlanner
                             .makeNext(
@@ -15873,14 +16126,7 @@ final class ReadingTTSProductController {
                 }
                 self.waitingForAuthorization = false
                 guard accepted, !self.userPaused else {
-                    self.pendingRequest = false
-                    self.state = .paused
-                    self.userPaused = true
-                    self.emit(
-                        .paused,
-                        message:
-                            "已取消；未启动语音 helper，也未发送正文"
-                    )
+                    self.pause()
                     return
                 }
                 self.requestOnline(planned, token: token)
@@ -15952,7 +16198,10 @@ final class ReadingTTSProductController {
                     pauseBeforeNextChapter
                 )
             } else {
-                try player.append(items: [item])
+                try player.append(
+                    items: [item],
+                    skippingEmptyChapters: emptyChaptersSinceLastBlock
+                )
             }
         } catch {
             pendingRequest = false
@@ -15960,6 +16209,7 @@ final class ReadingTTSProductController {
             return
         }
         playbackItems.append(item)
+        emptyChaptersSinceLastBlock.removeAll()
         cursor = planned.nextCursor
         nextBlockKind = .steady
         if cursor == nil {
@@ -16093,6 +16343,10 @@ final class ReadingTTSProductController {
                 failRecoverably("未缓存内容需要联网")
                 return
             case let .helperFailed(category):
+                if category == "service_access_denied" {
+                    failRecoverably("Microsoft 在线语音服务拒绝连接，请检查 Click 更新；已缓存内容仍可播放")
+                    return
+                }
                 let transient = [
                     "network_unavailable",
                     "timeout",
@@ -17536,6 +17790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     private lazy var readingChapterSnapshotLoader =
         ReadingChapterSnapshotLoader(script: Self.readerScript)
+    private var paragraphNavigationLoader: ReadingChapterSnapshotLoader?
     private var readingTTSPlayerView: NSVisualEffectView?
     private var readerWebViewBottomConstraint: NSLayoutConstraint?
     private let readingTTSButton = NSButton(
@@ -17678,7 +17933,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var gate2ANTimeoutExerciseStarted = false
     private var gate2ANBatchStarted = false
     private var gate2ANFinished = false
-    private var lastFocusedReadingLocator: String?
     private var installedReadingBridgeChapterIndex: Int?
     private var allNoteRows: [NoteRow] = []
     private var visibleNoteRows: [NoteRow] = []
@@ -17710,6 +17964,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var readerSettings = ReaderSettings.defaultSettings
     private let readerAPI = ReaderAPIClient()
     private let lookupSpeech = LocalReaderSpeech()
+    private var wordLookupPopover: WordLookupPopover?
     private var pdfAudioPlayer: AVAudioPlayer?
     private var playingPDFAudioNoteID: String?
     private let readingPositionKeyPrefix = "SentenceReader.lastReadingPosition.v1"
@@ -18056,6 +18311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         installApplicationMenu()
+        DispatchQueue.global(qos: .utility).async { LookupWordParts.prepare() }
         readerSettings = loadReaderSettings()
         buildWindow()
         installCommandUndoMonitor()
@@ -18490,6 +18746,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func dismissAttachedSheetIfNeeded() -> Bool {
+        if let popup = wordLookupPopover, popup.isShown {
+            popup.close()
+            return true
+        }
         guard let sheet = window.attachedSheet else {
             return false
         }
@@ -19658,22 +19918,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             returnToReadingTTSPosition(sender)
             return
         }
-        if let locator = lastFocusedReadingLocator,
-           let sentence = provider.sentence(at: locator) {
-            startReadingTTS(at: sentence)
-            return
-        }
+        let chapterIndex = currentChapterIndex
         webView.evaluateJavaScript(
             "window.__sentenceReaderReadingStartLocator && window.__sentenceReaderReadingStartLocator();"
         ) { [weak self] result, error in
             guard let self,
-                  error == nil,
+                  self.readingTextProvider === provider,
+                  self.currentChapterIndex == chapterIndex,
+                  self.installedReadingBridgeChapterIndex == chapterIndex,
+                  !self.readingTTSIsActive
+            else { return }
+            guard error == nil,
                   let locator = result as? String,
                   !locator.isEmpty,
-                  let provider = self.readingTextProvider,
                   let sentence = provider.sentence(at: locator)
             else {
-                self?.statusLabel.stringValue =
+                self.statusLabel.stringValue =
                     "当前页面没有可开始朗读的完整句子"
                 NSSound.beep()
                 return
@@ -19683,6 +19943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func startReadingTTS(at sentence: ReadingSentence) {
+        cancelReadingTTSParagraphNavigation()
         guard let provider = readingTextProvider,
               provider.document.revision
                 == readingAudioSession.documentRevision
@@ -19768,6 +20029,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     private func loadReadingTTSChapter(
         at index: Int,
+        using snapshotLoader: ReadingChapterSnapshotLoader? = nil,
         completion: @escaping (
             Result<ReadingChapter, Error>
         ) -> Void
@@ -19789,7 +20051,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             completion(.success(chapter))
             return
         }
-        readingChapterSnapshotLoader.load(
+        (snapshotLoader ?? readingChapterSnapshotLoader).load(
             chapterIndex: index,
             chapterURL: chapters[index],
             bookRootURL: bookRootURL
@@ -20017,6 +20279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     @objc private func closeReadingTTS(_ sender: Any?) {
+        cancelReadingTTSParagraphNavigation()
         exitListeningModeIfNeeded(restoreWindow: false)
         readingTTSProductController.stop()
         readingAudioSession.stop()
@@ -20267,30 +20530,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func moveReadingTTSByParagraph(direction: Int) {
-        guard direction == -1 || direction == 1,
-              let locator = readingTTSProductController
-                .snapshot().currentLocator,
-              let sentence = adjacentReadingTTSParagraph(
-                from: locator,
-                direction: direction
-              )
-        else {
-            statusLabel.stringValue =
-                direction < 0 ? "已经到第一段" : "后续段落尚未缓存"
-            NSSound.beep()
-            return
+        cancelReadingTTSParagraphNavigation()
+        let snapshot = readingTTSProductController.snapshot()
+        guard let provider = readingTextProvider,
+              let locator = snapshot.currentLocator,
+              let sentence = provider.sentence(at: locator) ?? readingTTSProductController.sentence(at: locator)
+        else { return }
+
+        // A paragraph jump may need an uncached chapter while normal audio prefetch is loading another.
+        var navigationLoader: ReadingChapterSnapshotLoader?
+        ReadingParagraphNavigator.adjacentParagraph(
+            from: sentence, direction: direction, document: provider.document,
+            loadChapter: { [weak self] index, completion in
+                guard let self else { return }
+                if let chapter = provider.chapter(at: index) {
+                    completion(.success(chapter))
+                    return
+                }
+                if navigationLoader == nil {
+                    navigationLoader = ReadingChapterSnapshotLoader(script: Self.readerScript)
+                    self.paragraphNavigationLoader = navigationLoader
+                }
+                self.loadReadingTTSChapter(at: index, using: navigationLoader, completion: completion)
+            }
+        ) { [weak self] result in
+            guard let self, self.readingTextProvider === provider,
+                  self.paragraphNavigationLoader === navigationLoader,
+                  self.readingTTSProductController.snapshot().sessionGeneration == snapshot.sessionGeneration else {
+                return
+            }
+            self.cancelReadingTTSParagraphNavigation()
+            switch result {
+            case let .success(sentence?):
+                self.startReadingTTS(at: sentence)
+            case .success(nil):
+                self.statusLabel.stringValue = direction < 0 ? "已经到第一段" : "已经到最后一段"
+                NSSound.beep()
+            case .failure:
+                self.statusLabel.stringValue = "无法读取相邻段落，请重试"
+                NSSound.beep()
+            }
         }
-        startReadingTTS(at: sentence)
     }
 
-    private func adjacentReadingTTSParagraph(
-        from locator: String,
-        direction: Int
-    ) -> ReadingSentence? {
-        readingTTSProductController.adjacentParagraph(
-            from: locator,
-            direction: direction
-        )
+    private func cancelReadingTTSParagraphNavigation() {
+        let loader = paragraphNavigationLoader
+        paragraphNavigationLoader = nil
+        loader?.stop()
     }
 
     @objc private func returnToReadingTTSPosition(
@@ -20595,6 +20881,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func resetReadingCore() {
+        cancelReadingTTSParagraphNavigation()
         let shouldRestoreOrderedOutWindow =
             mainWindowOrderedOutForListening
         mainWindowOrderedOutForListening = false
@@ -20624,7 +20911,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         )
         readingAudioSession.stop()
         readingTextProvider = nil
-        lastFocusedReadingLocator = nil
         installedReadingBridgeChapterIndex = nil
     }
 
@@ -20914,6 +21200,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     @objc private func showReaderSettings(_ sender: NSButton) {
         let menu = NSMenu(title: "阅读设置")
         menu.autoenablesItems = false
+        if !isComicReadingMode {
+            let voices = NSMenu(title: "英文朗读声音")
+            for voice in EnglishReaderVoice.allCases {
+                addReaderSettingItem(voice.title, action: voice.rawValue, to: voices,
+                                     isOn: voice == EnglishReaderVoice.selected)
+            }
+            let item = menu.addItem(withTitle: voices.title, action: nil, keyEquivalent: "")
+            item.submenu = voices
+            menu.addItem(.separator())
+        }
 
         if isPDFReadingMode {
             let mode = pdfReader.pageMode
@@ -21002,6 +21298,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     @objc private func changeReaderSetting(_ sender: NSMenuItem) {
         guard let action = sender.representedObject as? String else {
+            return
+        }
+        if let voice = EnglishReaderVoice(rawValue: action) {
+            UserDefaults.standard.set(voice.rawValue, forKey: EnglishReaderVoice.preference)
+            speakReaderText("The library was quiet. I opened my book and began to read.", chinese: false)
             return
         }
         if isPDFReadingMode, let colors = MacPDFColorMode(rawValue: action) {
@@ -24376,7 +24677,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         if !preservingPendingReadingMove {
             pendingReadingMove = nil
         }
-        lastFocusedReadingLocator = nil
         installedReadingBridgeChapterIndex = nil
         readingTTSButton.isHidden = true
         guard let bookRootURL,
@@ -26710,9 +27010,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 }
                 self.completePendingLibraryBookOpenIfReady()
             case "focus":
-                self.lastFocusedReadingLocator = (
-                    payload["locator"] as? String
-                )?.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.statusLabel.stringValue = text.isEmpty ? "已聚焦当前句" : "已聚焦：\(text)"
             case "note":
                 self.statusLabel.stringValue = "正在为当前句添加备注"
@@ -26958,47 +27255,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             )
             return
         }
-        guard let bookID = readerBookID, !bookID.isEmpty else {
-            statusLabel.stringValue = "Reader API 未连接，无法查词"
-            return
-        }
+        let bookID = readerBookID
+        showLookupAlert(bookID: bookID, word: cleanedWord, sentence: sentence,
+                        sentenceIndex: sentenceIndex, sentenceTargets: sentenceTargets, payload: nil)
+        guard let popup = wordLookupPopover, popup.isShown, window.attachedSheet == nil,
+              let bookID, !bookID.isEmpty else { return }
 
-        statusLabel.stringValue = "正在查词：\(cleanedWord)"
-        DispatchQueue.global(qos: .userInitiated).async { [readerAPI] in
-            let payload = readerAPI.lookupWord(
-                bookID: bookID,
-                word: cleanedWord,
-                sentenceIndex: sentenceIndex,
-                sentence: sentence
-            )
-            let lemma = Self.lookupLemma(from: payload) ?? cleanedWord.lowercased()
-            readerAPI.createLookupEvent(
-                bookID: bookID,
-                surface: "mac-native",
-                lemma: lemma,
-                sentenceIndex: sentenceIndex,
-                sentence: sentence
-            )
-            DispatchQueue.main.async {
-                self.showLookupAlert(
-                    bookID: bookID,
-                    word: cleanedWord,
-                    sentence: sentence,
-                    sentenceIndex: sentenceIndex,
-                    sentenceTargets: sentenceTargets,
-                    payload: payload
-                )
+        DispatchQueue.global(qos: .userInitiated).async { [readerAPI, weak popup] in
+            let payload = readerAPI.lookupWord(bookID: bookID, word: cleanedWord,
+                                               sentenceIndex: sentenceIndex, sentence: sentence)
+            if payload?["item"] != nil {
+                DispatchQueue.main.async { [weak self, weak popup] in
+                    guard let self, let popup, self.wordLookupPopover === popup, popup.isShown,
+                          self.readerBookID == bookID else { return }
+                    self.showLookupAlert(bookID: bookID, word: cleanedWord, sentence: sentence,
+                                         sentenceIndex: sentenceIndex, sentenceTargets: sentenceTargets,
+                                         payload: payload, updating: popup)
+                }
             }
+            let lemma = Self.lookupLemma(from: payload) ?? cleanedWord.lowercased()
+            readerAPI.createLookupEvent(bookID: bookID, surface: "mac-native", lemma: lemma,
+                                        sentenceIndex: sentenceIndex, sentence: sentence)
         }
     }
 
     private func showLookupAlert(
-        bookID: String,
+        bookID: String?,
         word: String,
         sentence: String,
         sentenceIndex: String,
         sentenceTargets: [[String: Any]] = [],
-        payload: [String: Any]?
+        payload: [String: Any]?,
+        updating: WordLookupPopover? = nil
     ) {
         guard window.attachedSheet == nil else {
             statusLabel.stringValue = "已有弹窗打开，查词结果未显示"
@@ -27007,8 +27295,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
         let item = payload?["item"] as? [String: Any]
         let occurrence = Self.firstLookupOccurrence(from: payload)
-        let displayWord = Self.lookupText(item?["surface"]).isEmpty ? word : Self.lookupText(item?["surface"])
-        let meaning = Self.lookupText(item?["context_meaning_zh"])
+        let displayWord = word
+        let localMeaning = LookupWordParts.dictionary[word.lowercased()] ?? ""
+        let contextualMeaning = Self.lookupText(item?["context_meaning_zh"])
+        let meaning = contextualMeaning.isEmpty ? localMeaning : contextualMeaning
         let meaningSource = Self.lookupText(item?["meaning_source"])
         let metadata = item?["metadata"] as? [String: Any]
         let rawPartOfSpeechZH = Self.lookupText(item?["part_of_speech_zh"]).isEmpty
@@ -27035,16 +27325,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             : Self.lookupText(occurrence?["chinese_sentence"])
 
         let partOfSpeechShortTitle = Self.lookupPartOfSpeechShortTitle(primary: rawPartOfSpeechZH, fallback: rawPartOfSpeech)
-        var meaningLines: [String] = []
-        if item == nil {
-            meaningLines.append("未收录。可以先读词，或回到原句添加备注。")
-        } else {
-            let compactMeaning = [partOfSpeechShortTitle, meaning.isEmpty ? "未确认释义" : meaning]
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            meaningLines.append(compactMeaning.isEmpty ? "未确认释义" : compactMeaning)
-        }
-
         var evidenceLines: [String] = []
         if !meaningSource.isEmpty {
             evidenceLines.append("来源：\(Self.lookupMeaningSourceTitle(meaningSource))")
@@ -27079,163 +27359,175 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             evidenceLines.append("暂无更多证据。")
         }
 
-        let alert = NSAlert()
-        alert.messageText = ""
-        alert.informativeText = ""
-
-        let phonetic = LookupPronunciation.label(word: displayWord, dictionary: item?["dictionary"] as? [String: Any])
-        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 430, height: 199))
-        var lookupActionTargets: [LookupActionTarget] = []
-        func makeLookupActionButton(title: String, symbolName: String?, frame: NSRect, action: @escaping () -> Void) -> NSButton {
-            let target = LookupActionTarget(action: action)
-            lookupActionTargets.append(target)
-            let button = NSButton(title: title, target: target, action: #selector(LookupActionTarget.invokeLookupAction(_:)))
-            button.frame = frame
-            button.bezelStyle = .rounded
-            button.font = NSFont(name: "Microsoft YaHei", size: 13) ?? NSFont.systemFont(ofSize: 13, weight: .medium)
-            if let symbolName,
-               #available(macOS 11.0, *),
-               let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: title) {
-                button.image = image
-                button.imagePosition = .imageLeading
-            }
+        let parts = LookupWordParts.analysis(for: displayWord)
+        let heading = displayWord
+        let explanation = parts.map { [$0.form, $0.hint].filter { !$0.isEmpty }.joined(separator: "  ") }.joined(separator: "\n")
+        let width = min(356, max(260, window.frame.width - 32))
+        let margin: CGFloat = 22
+        let bodyWidth = width - 2 * margin
+        let card = LookupContentView()
+        if updating == nil { wordLookupPopover?.close() }
+        let popup = updating ?? WordLookupPopover()
+        popup.animates = false
+        popup.behavior = .transient
+        popup.delegate = popup
+        let controller = popup.contentViewController ?? NSViewController()
+        var targets: [LookupActionTarget] = []
+        func target(_ action: @escaping () -> Void) -> LookupActionTarget {
+            let result = LookupActionTarget(action: action)
+            targets.append(result)
+            return result
+        }
+        let invoke = #selector(LookupActionTarget.invokeLookupAction(_:))
+        let menu = NSMenu()
+        func menuItem(_ title: String, action: @escaping () -> Void) {
+            let item = menu.addItem(withTitle: title, action: invoke, keyEquivalent: "")
+            item.target = target(action)
+        }
+        func icon(_ name: String, label: String, x: CGFloat) -> NSButton {
+            let button = NSButton()
+            button.frame = NSRect(x: x, y: 12, width: 28, height: 28)
+            button.isBordered = false
+            button.image = NSImage(systemSymbolName: name, accessibilityDescription: label)
+            button.imagePosition = .imageOnly
+            button.contentTintColor = .secondaryLabelColor
+            button.toolTip = label
+            button.setAccessibilityLabel(label)
+            card.addSubview(button)
             return button
         }
-
-        let wordTarget = LookupActionTarget { [weak self] in
-            self?.statusLabel.stringValue = "已点击单词，准备朗读：\(displayWord)"
-            self?.speakReaderText(displayWord, chinese: false)
+        let close = icon("xmark", label: "关闭", x: width - 40)
+        close.target = target { [weak popup] in popup?.close() }
+        close.action = invoke
+        close.keyEquivalent = "\u{1b}"
+        close.keyEquivalentModifierMask = []
+        let more = icon("ellipsis", label: "更多", x: width - 72)
+        func showDetail(_ text: String) {
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = true
+            scroll.autohidesScrollers = true
+            let view = NSTextView()
+            view.isEditable = false
+            view.textContainerInset = NSSize(width: 12, height: 10)
+            view.font = .systemFont(ofSize: 14)
+            view.string = text
+            view.isVerticallyResizable = true
+            view.autoresizingMask = [.width]
+            scroll.documentView = view
+            let controller = NSViewController()
+            controller.view = scroll
+            let popover = NSPopover()
+            popover.contentViewController = controller
+            popover.contentSize = NSSize(width: bodyWidth, height: min(210, max(70, CGFloat(text.components(separatedBy: "\n").count) * 24 + 32)))
+            view.frame = NSRect(origin: .zero, size: popover.contentSize)
+            view.textContainer?.widthTracksTextView = true
+            popover.behavior = .transient
+            popover.animates = false
+            popup.explanation = popover
+            popover.show(relativeTo: more.bounds, of: more, preferredEdge: .maxY)
         }
-        lookupActionTargets.append(wordTarget)
-        let clickableWordButton = LookupWordButton(title: displayWord, target: wordTarget, action: #selector(LookupActionTarget.invokeLookupAction(_:)))
-        clickableWordButton.frame = NSRect(x: 0, y: 145, width: 430, height: 52)
-        clickableWordButton.setButtonType(.momentaryPushIn)
-        clickableWordButton.bezelStyle = .rounded
-        clickableWordButton.isBordered = true
-        clickableWordButton.wantsLayer = true
-        clickableWordButton.layer?.cornerRadius = 8
-        clickableWordButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
-        clickableWordButton.toolTip = "点击朗读单词"
-        if #available(macOS 11.0, *),
-           let image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "朗读") {
-            clickableWordButton.image = image
-            clickableWordButton.imagePosition = .imageTrailing
-        }
-        clickableWordButton.font = NSFont(name: "Microsoft YaHei", size: 34) ?? NSFont.systemFont(ofSize: 34, weight: .bold)
-        clickableWordButton.alignment = .center
-        clickableWordButton.contentTintColor = NSColor.labelColor
-        accessory.addSubview(clickableWordButton)
-        let pronunciation = NSTextField(labelWithString: phonetic)
-        pronunciation.frame = NSRect(x: 0, y: 117, width: 430, height: 23)
-        pronunciation.font = .systemFont(ofSize: 16)
-        pronunciation.alignment = .center
-        pronunciation.textColor = .secondaryLabelColor
-        pronunciation.toolTip = phonetic
-        accessory.addSubview(pronunciation)
-
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 48, width: 430, height: 64))
-        let textView = NSTextView(frame: scroll.bounds)
-        textView.font = NSFont(name: "Microsoft YaHei", size: 19) ?? NSFont.systemFont(ofSize: 19, weight: .medium)
-        textView.string = meaningLines.joined(separator: "\n")
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
-        textView.textContainer?.widthTracksTextView = true
-        textView.alignment = .center
-        textView.textContainerInset = NSSize(width: 0, height: 17)
-        textView.drawsBackground = false
-        textView.textColor = NSColor.labelColor
-        scroll.documentView = textView
-        scroll.hasVerticalScroller = false
-        scroll.borderType = .noBorder
-        accessory.addSubview(scroll)
-
+        if !parts.isEmpty { menuItem("构词详解") { showDetail(explanation) } }
         let speakMeaning = popupSpeakText.isEmpty
-            ? [partOfSpeechTitle, meaning].filter { !$0.isEmpty }.joined(separator: "，")
-            : popupSpeakText
-
-        let buttonY: CGFloat = 8
-        let readMeaningButton = makeLookupActionButton(
-            title: "读释义",
-            symbolName: "text.bubble.fill",
-            frame: NSRect(x: 0, y: buttonY, width: 92, height: 30)
-        ) { [weak self] in
-            self?.speakReaderText(speakMeaning, chinese: true)
+            ? [partOfSpeechTitle, meaning].filter { !$0.isEmpty }.joined(separator: "，") : popupSpeakText
+        if !meaning.isEmpty || !popupSpeakText.isEmpty {
+            menuItem("读释义") { [weak self] in self?.speakReaderText(speakMeaning, chinese: true) }
         }
-        accessory.addSubview(readMeaningButton)
-
-        if item != nil {
-            var showingEvidence = false
-            weak var evidenceButton: NSButton?
-            let button = makeLookupActionButton(
-                title: "证据",
-                symbolName: "doc.text.magnifyingglass",
-                frame: NSRect(x: 100, y: buttonY, width: 82, height: 30)
-            ) {
-                showingEvidence.toggle()
-                textView.string = showingEvidence ? evidenceLines.joined(separator: "\n") : meaningLines.joined(separator: "\n")
-                scroll.hasVerticalScroller = showingEvidence
-                textView.alignment = showingEvidence ? .left : .center
-                textView.font = showingEvidence
-                    ? (NSFont(name: "Microsoft YaHei", size: 14) ?? NSFont.systemFont(ofSize: 14))
-                    : (NSFont(name: "Microsoft YaHei", size: 19) ?? NSFont.systemFont(ofSize: 19, weight: .medium))
-                textView.textContainerInset = showingEvidence ? NSSize(width: 0, height: 4) : NSSize(width: 0, height: 17)
-                evidenceButton?.title = showingEvidence ? "释义" : "证据"
-            }
-            evidenceButton = button
-            accessory.addSubview(button)
-        } else {
-            let noteButton = makeLookupActionButton(
-                title: "添加备注",
-                symbolName: "note.text",
-                frame: NSRect(x: 100, y: buttonY, width: 104, height: 30)
-            ) { [weak self] in
-                guard let self else { return }
-                if let sheet = self.window.attachedSheet {
-                    self.window.endSheet(sheet)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    self.showNotePanel(
-                        sentence: sentence,
-                        sentenceIndex: sentenceIndex,
-                        sentenceTargets: sentenceTargets
-                    )
+        if item != nil { menuItem("证据") { showDetail(evidenceLines.joined(separator: "\n")) } }
+        if let bookID {
+            if item == nil {
+                menuItem("添加备注") { [weak self] in
+                    popup.close()
+                    DispatchQueue.main.async {
+                        self?.showNotePanel(sentence: sentence, sentenceIndex: sentenceIndex, sentenceTargets: sentenceTargets)
+                    }
                 }
             }
-            accessory.addSubview(noteButton)
-        }
-
-        let correctionButton = makeLookupActionButton(
-            title: "纠错",
-            symbolName: "pencil",
-            frame: NSRect(x: 214, y: buttonY, width: 84, height: 30)
-        ) { [weak self] in
-            guard let self else { return }
-            if let sheet = self.window.attachedSheet {
-                self.window.endSheet(sheet)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                self.showLookupCorrectionPanel(
-                    bookID: bookID,
-                    word: displayWord,
-                    currentMeaning: meaning,
-                    sentence: sentence,
-                    sentenceIndex: sentenceIndex
-                )
+            menuItem("纠错") { [weak self] in
+                popup.close()
+                DispatchQueue.main.async {
+                    self?.showLookupCorrectionPanel(bookID: bookID, word: displayWord, currentMeaning: meaning,
+                                                    sentence: sentence, sentenceIndex: sentenceIndex)
+                }
             }
         }
-        accessory.addSubview(correctionButton)
-
-        alert.accessoryView = accessory
-        alert.addButton(withTitle: "关闭")
-
-        alert.beginSheetModal(for: window) { [weak self, lookupActionTargets] _ in
-            // AppKit controls hold their targets weakly for the lifetime of the sheet.
-            withExtendedLifetime(lookupActionTargets) { self?.lookupSpeech.stop() }
+        more.isHidden = menu.items.isEmpty
+        more.menu = menu
+        more.target = target { [weak more] in
+            guard let more else { return }
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: more.bounds.minY), in: more)
         }
+        more.action = invoke
+
+        let replay = target { [weak self] in self?.speakReaderText(displayWord, chinese: false) }
+        let wordButton = LookupWordButton(title: heading, target: replay, action: invoke)
+        let titleFont = NSFont.systemFont(ofSize: heading.count > 20 ? 21 : 27, weight: .semibold)
+        let styled = NSAttributedString(string: heading, attributes: [.font: titleFont, .foregroundColor: NSColor.labelColor])
+        wordButton.attributedTitle = styled
+        let speaker = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: nil)
+        wordButton.image = speaker?.withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+        wordButton.imagePosition = .imageTrailing
+        wordButton.contentTintColor = .secondaryLabelColor
+        wordButton.isBordered = false
+        wordButton.alignment = .left
+        wordButton.cell?.wraps = true
+        wordButton.cell?.lineBreakMode = .byCharWrapping
+        wordButton.toolTip = explanation.isEmpty ? "点击朗读单词" : explanation
+        wordButton.setAccessibilityLabel("朗读 " + displayWord)
+        let titleWidth = min(ceil(styled.size().width) + 35, width - margin - (more.isHidden ? 48 : 80))
+        let titleHeight = max(38, ceil(wordButton.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: titleWidth, height: 2000)).height ?? 38))
+        wordButton.frame = NSRect(x: margin - 2, y: 12, width: titleWidth, height: titleHeight)
+        card.addSubview(wordButton)
+
+        var y: CGFloat = wordButton.frame.maxY + 2
+        func line(_ text: String, font: NSFont, color: NSColor, spacing: CGFloat, isDefinition: Bool = false) {
+            let preview = isDefinition ? text.split(whereSeparator: \.isNewline).joined(separator: " ") : text
+            let label = NSTextField(wrappingLabelWithString: preview)
+            label.font = font
+            label.textColor = color
+            label.isSelectable = true
+            label.preferredMaxLayoutWidth = bodyWidth
+            let height = ceil(label.fittingSize.height) + 2
+            let twoLines = ceil(NSLayoutManager().defaultLineHeight(for: font)) * 2 + 2
+            let visible = isDefinition ? min(height, twoLines) : height
+            if visible < height {
+                label.maximumNumberOfLines = 2
+                label.cell?.truncatesLastVisibleLine = true
+                label.toolTip = text
+                menuItem("完整释义") { showDetail(text) }
+            }
+            label.frame = NSRect(x: margin - 2, y: y, width: bodyWidth, height: visible)
+            card.addSubview(label)
+            y += visible + spacing
+        }
+        let phonetic = LookupPronunciation.label(word: displayWord, dictionary: item?["dictionary"] as? [String: Any])
+        if phonetic != "暂无词典音标" {
+            line(phonetic, font: .systemFont(ofSize: 14), color: .secondaryLabelColor, spacing: 8)
+        }
+        if !meaning.isEmpty {
+            let definition = [partOfSpeechShortTitle, meaning].filter { !$0.isEmpty }.joined(separator: "  ")
+            line(definition, font: .systemFont(ofSize: 18), color: .labelColor, spacing: 4, isDefinition: true)
+        } else if parts.isEmpty {
+            line("暂无释义", font: .systemFont(ofSize: 15), color: .secondaryLabelColor, spacing: 4)
+        }
+        if !parts.isEmpty {
+            line(LookupWordParts.breakdown(parts), font: .systemFont(ofSize: 15), color: .labelColor, spacing: 4)
+        }
+        let size = NSSize(width: width, height: ceil(y + 12))
+        card.frame = NSRect(origin: .zero, size: size)
+        controller.view = card
+        popup.contentViewController = controller
+        popup.contentSize = size
+        popup.targets = targets
+        guard updating == nil, let anchor = window.contentView else { return }
+        wordLookupPopover = popup
+        popup.didClose = { [weak self, weak popup] in
+            guard let self, self.wordLookupPopover === popup else { return }
+            self.wordLookupPopover = nil
+            self.lookupSpeech.stop()
+        }
+        let position = anchor.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        let point = anchor.bounds.contains(position) ? position : NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY)
+        popup.show(relativeTo: NSRect(origin: point, size: NSSize(width: 1, height: 1)), of: anchor, preferredEdge: .minY)
         speakReaderText(displayWord, chinese: false)
     }
 
@@ -29138,6 +29430,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           documentRevision: window.__clickReadingDocumentRevision
         };
       };
+      // Measure the destination spread in client coordinates, including while a turn is animating.
+      function readingSpreadBounds() {
+        const surfaceLeft = pageSurface().getBoundingClientRect().left;
+        const left = surfaceLeft + pageOffsetForIndex(pageIndex) + leftPageSliverGuard(pageIndex);
+        return { left: left, right: left + pageStep(), surfaceLeft: surfaceLeft };
+      }
+      function readingFragmentOnSpread(node, spread) {
+        return Array.from(node.getClientRects()).some(function (rect) {
+          return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight
+            && rect.right > spread.left && rect.left < spread.right;
+        });
+      }
+      function revealReadingFragments(fragments) {
+        const spread = readingSpreadBounds();
+        if (fragments.some(function (node) { return readingFragmentOnSpread(node, spread); })) { return; }
+        for (const node of fragments) {
+          const rect = Array.from(node.getClientRects()).find(function (line) { return line.width > 0 && line.height > 0; });
+          if (!rect) { continue; }
+          const lineCenter = (rect.left + rect.right) / 2 - spread.surfaceLeft;
+          pageIndex = Math.max(0, Math.min(Math.floor(lineCenter / pageStep()), maxPageIndex()));
+          applyPage(false, 0);
+          return;
+        }
+      }
+      let focusedReadingFragment = null;
       window.__sentenceReaderFocusReadingLocator = function (locator) {
         const target = String(locator || '');
         const fragments = Array.from(document.querySelectorAll('.sr-sentence[data-sr-locator]')).filter(function (node) {
@@ -29148,41 +29465,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           node.classList.remove('sr-reading-focused');
         });
         fragments.forEach(function (node) { node.classList.add('sr-reading-focused'); });
-        const first = fragments[0];
-        pageIndex = Math.max(0, Math.min(Math.round(first.offsetLeft / pageStep()), maxPageIndex()));
-        applyPage(false, 0);
+        focusedReadingFragment = fragments[0];
+        revealReadingFragments(fragments);
         return true;
       };
       window.__sentenceReaderReadingStartLocator = function () {
-        const focused = document.querySelector('.sr-sentence.sr-focused[data-sr-locator], .sr-sentence.sr-reading-focused[data-sr-locator]');
-        if (focused && focused.dataset.srLocator) {
-          return String(focused.dataset.srLocator);
+        const spread = readingSpreadBounds();
+        if (focusedReadingFragment && focusedReadingFragment.isConnected
+            && focusedReadingFragment.dataset.srLocator && readingFragmentOnSpread(focusedReadingFragment, spread)) {
+          return focusedReadingFragment.dataset.srLocator;
         }
-        const left = pageOffsetForIndex(pageIndex);
-        const right = left + pageStep();
-        const candidates = Array.from(
-          document.querySelectorAll(
-            '.sr-sentence[data-sr-locator]'
-          )
-        ).filter(function (node) {
-          const nodeLeft = Number(node.offsetLeft || 0);
-          const width = Math.max(
-            1,
-            Number(node.offsetWidth || 0)
-          );
-          return nodeLeft >= left - 1
-            && nodeLeft + width <= right + 1;
-        }).sort(function (first, second) {
-          const horizontal = Number(first.offsetLeft || 0)
-            - Number(second.offsetLeft || 0);
-          if (horizontal !== 0) { return horizontal; }
-          return Number(first.offsetTop || 0)
-            - Number(second.offsetTop || 0);
-        });
-        const first = candidates[0];
-        return first && first.dataset.srLocator
-          ? String(first.dataset.srLocator)
-          : '';
+        const sentences = new Map();
+        for (const node of document.querySelectorAll('.sr-sentence[data-sr-locator]')) {
+          const locator = node.dataset.srLocator;
+          if (!sentences.has(locator)) { sentences.set(locator, []); }
+          sentences.get(locator).push(node);
+        }
+        // DOM order preserves the reading order of centered headings and both columns of a spread.
+        for (const [locator, fragments] of sentences) {
+          const lines = fragments.flatMap(function (node) { return Array.from(node.getClientRects()); })
+            .filter(function (line) { return line.width > 0 && line.height > 0; });
+          if (lines.length && lines.every(function (line) {
+            return line.left >= spread.left - 1 && line.right <= spread.right + 1
+              && line.top >= -1 && line.bottom <= window.innerHeight + 1;
+          })) { return locator; }
+        }
+        return '';
       };
       window.__sentenceReaderSetPlayingLocator = function (
         locator,
@@ -29205,15 +29513,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
           node.classList.add('sr-reading-playing');
         });
         if (follow && fragments.length) {
-          const first = fragments[0];
-          pageIndex = Math.max(
-            0,
-            Math.min(
-              Math.round(first.offsetLeft / pageStep()),
-              maxPageIndex()
-            )
-          );
-          applyPage(false, 0);
+          revealReadingFragments(fragments);
         }
         return fragments.length > 0;
       };
@@ -30230,8 +30530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         const nodes = resolveAnnotationNodes(item || {});
         if (!nodes.length) { return false; }
         const sentence = nodes[0];
-        pageIndex = Math.max(0, Math.min(Math.round(sentence.offsetLeft / pageStep()), maxPageIndex()));
-        applyPage(false, 0);
+        revealReadingFragments([sentence]);
         window.setTimeout(function () { focus(sentence); }, 30);
         return true;
       };
@@ -30435,6 +30734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         const before = pageIndex;
         pageIndex = Math.max(0, Math.min(pageIndex + direction, maxPageIndex()));
         if (pageIndex !== before) {
+          if (!options.silent) { focusedReadingFragment = null; }
           applyPage(true, direction);
         } else {
           post({ type: 'edge', direction: direction < 0 ? 'previous' : 'next' });
@@ -30496,6 +30796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
       }
       function focus(sentence) {
         if (!sentence) { return; }
+        focusedReadingFragment = sentence;
         document.querySelectorAll('.sr-sentence.sr-focused').forEach(function (node) { node.classList.remove('sr-focused'); });
         sentence.classList.add('sr-focused');
         post({

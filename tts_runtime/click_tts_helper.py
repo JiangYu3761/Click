@@ -29,7 +29,7 @@ import edge_tts
 
 PROTOCOL_VERSION = 1
 HELPER_VERSION = "0.1.0"
-EXPECTED_EDGE_TTS_VERSION = "7.2.8"
+EXPECTED_EDGE_TTS_VERSION = "7.4.1"
 DISCLOSURE_REVISION = "edge-online-2026-07-v1"
 CACHE_NAMESPACE = "reading-v2/probe-v1"
 NETWORK_HOSTNAME = "speech.platform.bing.com"
@@ -180,6 +180,7 @@ _ERROR_MESSAGES = {
     "network_unavailable": "online TTS network is unavailable",
     "protocol_error": "online TTS protocol response is invalid",
     "rate_limited": "online TTS request was rate limited",
+    "service_access_denied": "online TTS service refused this client request",
     "runtime_version_mismatch": "bundled edge_tts runtime version does not match",
     "service_unavailable": "online TTS service is unavailable",
     "timeout": "online TTS request timed out",
@@ -1188,6 +1189,8 @@ def _classify_provider_error(error: BaseException) -> Tuple[str, bool]:
     if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
         return "timeout", True
     status = getattr(error, "status", None)
+    if status in (401, 403):
+        return "service_access_denied", False
     if status == 429:
         return "rate_limited", True
     if isinstance(status, int) and 500 <= status <= 599:

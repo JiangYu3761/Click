@@ -12,7 +12,7 @@ those verified artifacts into the runtime's `licenses/` directory.
 | Component | Version | License identifier | Source |
 | --- | --- | --- | --- |
 | CPython / python-build-standalone artifact | 3.11.15 / 20260602 | Python-2.0 and MPL-2.0; the complete upstream license set is pinned to source commit `9150a58ba8fbf6e9f0683ec3d66365e9b3d1d8e8` | https://github.com/astral-sh/python-build-standalone |
-| edge-tts | 7.2.8 | LGPL-3.0-only AND MIT | https://github.com/rany2/edge-tts |
+| edge-tts | 7.4.1 | LGPL-3.0-only AND MIT | https://github.com/rany2/edge-tts |
 | aiohappyeyeballs | 2.7.1 | PSF-2.0 | https://github.com/aio-libs/aiohappyeyeballs |
 | aiohttp | 3.14.3 | Apache-2.0 AND MIT | https://github.com/aio-libs/aiohttp |
 | aiosignal | 1.4.0 | Apache-2.0 | https://github.com/aio-libs/aiosignal |

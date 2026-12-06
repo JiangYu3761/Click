@@ -8,6 +8,20 @@ private func pump(_ seconds: TimeInterval = 0.08) {
     RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
 }
 
+private extension ClickPDFView {
+    func checkWordsBesideRatio() {
+        let file = Bundle.main.url(forResource: "click-pdf-ratio", withExtension: "pdf")!
+        document = PDFDocument(url: file)!
+        enableDataDetectors = false
+        let page = document!.page(at: 0)!
+        // This font's declared bounds cover several lines. Test at the visible glyphs.
+        check(lookupWord(at: CGPoint(x: 101, y: 199), on: page) == "luminous", "word above 1:13")
+        check(lookupWord(at: CGPoint(x: 101, y: 159), on: page) == "verdant", "word below 1:13")
+        check(lookupWord(at: CGPoint(x: 101, y: 179), on: page) == nil, "ratio must not open a word card")
+        check(lookupWord(at: CGPoint(x: 217, y: 82), on: page) == "ephemeral", "word beside 1:13")
+    }
+}
+
 private func createPDF(at file: URL) {
     var page = CGRect(x: 0, y: 0, width: 600, height: 800)
     let context = CGContext(file as CFURL, mediaBox: &page, nil)!
@@ -267,12 +281,14 @@ private extension AppDelegate {
 
     func checkWordSheet(on host: NSWindow) {
         window = host
-        showLookupAlert(bookID: "fixture", word: "reader", sentence: "A reader.", sentenceIndex: "1", payload: nil)
+        showLookupAlert(bookID: "fixture", word: "bridegroom", sentence: "The bridegroom arrived.", sentenceIndex: "1", payload: nil)
         pump()
-        guard let sheet = host.attachedSheet, let root = sheet.contentView else { fatalError("word card missing") }
+        guard let sheet = wordLookupPopover, sheet.isShown, !sheet.animates, let root = sheet.contentViewController?.view else { fatalError("word card missing") }
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let controls = descendants(root)
         guard let word = controls.compactMap({ $0 as? LookupWordButton }).first else { fatalError("missing replay button") }
+        check(word.attributedTitle.string == "bridegroom", "show the original spelling")
+        check(controls.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "bride（新娘） + groom（新郎）" }, "each gloss must be visible beside its constituent without an extra click")
         check(controls.compactMap { $0 as? NSTextField }.contains { $0.stringValue.hasPrefix("美 /") }, "missing IPA on word card")
         let timeout = Date().addingTimeInterval(30)
         while !statusLabel.stringValue.contains("Kokoro") && Date() < timeout { pump(0.02) }
@@ -282,7 +298,7 @@ private extension AppDelegate {
         pump(1.8)
         word.performClick(nil)
         check(statusLabel.stringValue.contains("重播"), "same sheet must retain its action target")
-        host.endSheet(sheet)
+        sheet.close()
         pump()
         print("Word sheet displayed IPA, autoplayed, and replayed twice through its visible button")
     }
@@ -351,6 +367,16 @@ private enum PDFInteractionRegression {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        ClickPDFView().checkWordsBesideRatio()
+        for (word, expected) in [("Bridegroom", "bride（新娘） + groom（新郎）"),
+                                 ("bridegrooms", "groom（新郎） + -s（"), ("toothbrush", "brush（刷子）"),
+                                 ("sunflower", "sun（太阳）"), ("newspapers", "paper（纸）"),
+                                 ("bridegroom’s", "'s（所有格）"), ("transport", "port（携带）"),
+                                 ("unbelievable", "believe（相信） + -able（能……的）")] {
+            let parts = LookupWordParts.analysis(for: word)
+            check(LookupWordParts.breakdown(parts).contains(expected), "missing gloss: " + word)
+        }
+        check(LookupWordParts.analysis(for: "carpet").isEmpty, "avoid a false compound")
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try! FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
